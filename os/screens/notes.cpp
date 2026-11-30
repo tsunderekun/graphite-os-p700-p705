@@ -6,7 +6,10 @@
 // All disk I/O happens in the constructor, on_show(), tick() or taps — never in
 // draw().
 #include "graphite.h"
+#include "format.h"
 #include "screens.h"
+#include "input.h"
+#include "notes_search.h"
 #include <X11/keysym.h>
 #include <X11/XF86keysym.h>
 #include <dirent.h>
@@ -26,6 +29,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <memory>
 
 namespace {
 
@@ -41,9 +45,9 @@ const int TEXT_W = 440;
 const int LH = 24;
 const int TEXT_ROWS = 17;                    // 100..508, keyboard starts at 512
 
-const int LIST_Y = 152;
+const int LIST_Y = 200;
 const int LIST_ROW_H = 64;
-const int LIST_ROWS = 9;
+const int LIST_ROWS = 8;
 
 const int KB_Y = 512;
 const int KB_PAD = 8;
@@ -158,16 +162,6 @@ std::string trim(const std::string &s) {
     return s.substr(a, b - a);
 }
 
-std::string notes_count(int n) {
-    char b[64];
-    int m10 = n % 10, m100 = n % 100;
-    const char *w = "заметок";
-    if (m10 == 1 && m100 != 11) w = "заметка";
-    else if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) w = "заметки";
-    std::snprintf(b, sizeof b, "%d %s", n, w);
-    return b;
-}
-
 // ---------------------------------------------------------------- paths
 
 std::string home_dir() {
@@ -250,23 +244,13 @@ std::string fmt_size(unsigned long long n) {
 }
 
 std::string fmt_date(time_t t) {
-    static const char *mon[] = {"янв", "фев", "мар", "апр", "мая", "июн",
-                                "июл", "авг", "сен", "окт", "ноя", "дек"};
-    struct tm tmv;
-    localtime_r(&t, &tmv);
     time_t n = time(nullptr);
     struct tm now;
     localtime_r(&n, &now);
-    char b[48];
-    int m = tmv.tm_mon;
-    if (m < 0 || m > 11) m = 0;
-    if (tmv.tm_year == now.tm_year)
-        std::snprintf(b, sizeof b, "%d %s, %02d:%02d", tmv.tm_mday, mon[m],
-                      tmv.tm_hour, tmv.tm_min);
-    else
-        std::snprintf(b, sizeof b, "%d %s %d", tmv.tm_mday, mon[m],
-                      tmv.tm_year + 1900);
-    return b;
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    if (tmv.tm_year == now.tm_year) return ru_datetime(t);
+    return ru_date_short(t) + " " + std::to_string(tmv.tm_year + 1900);
 }
 
 // Drop a trailing incomplete UTF-8 sequence after a byte-limit cut.
@@ -393,6 +377,16 @@ struct Notes : ScreenView {
     int notes_drag = 0;
     int dlg_idx = -1;
     std::string rename_buf;
+    TextField search_field{120};
+    KbModel search_keyboard;
+    bool search_mode_text = false, search_kb_open = false, search_incomplete = false;
+    unsigned search_generation = 0, search_changed = 0;
+    std::vector<int> search_results;
+    std::vector<int> search_name_results, search_text_results;
+    std::vector<std::string> search_snippets;
+    size_t search_cursor = 0;
+    FILE *search_file = nullptr;
+    NotesSearch::Reader search_reader;
 
     // picker overlay
     bool picker_open = false;
@@ -1037,12 +1031,64 @@ struct Notes : ScreenView {
         notes_drag = 0;
         drag_px = 0;
         scan_notes();
+        search_field.clear(); search_mode_text=false; search_kb_open=false;
         picker_open = false;
     }
 
     int list_max_top() const {
-        int m = (int)notes.size() - LIST_ROWS;
+        int m = (int)visible_notes().size() - LIST_ROWS;
         return m > 0 ? m : 0;
+    }
+
+    bool search_active() const {
+        return mode == M_LIST && search_mode_text && !search_field.text().empty() &&
+               search_cursor < notes.size() && search_cursor < NotesSearch::MaxFiles;
+    }
+
+    void cancel_search() {
+        ++search_generation;
+        if (search_file) { std::fclose(search_file); search_file=nullptr; }
+        search_cursor=0; search_reader=NotesSearch::Reader{}; search_name_results.clear(); search_text_results.clear(); search_snippets.clear(); search_incomplete=false;
+    }
+    const std::vector<int> visible_notes() const {
+        if (search_field.text().empty()) { std::vector<int> v; for(int i=0;i<(int)notes.size();++i)v.push_back(i); return v; }
+        std::vector<int> v=search_name_results; v.insert(v.end(),search_text_results.begin(),search_text_results.end()); return v;
+    }
+    void begin_search() {
+        cancel_search(); search_changed=(unsigned)now_ms(); notes_top=0;
+        if (search_field.text().empty()) return;
+        const std::string q=search_field.text();
+        for(int i=0;i<(int)notes.size();++i) if(NotesSearch::contains(notes[(size_t)i].name,q)) search_name_results.push_back(i);
+        if(!search_mode_text) return;
+        search_reader.generation=search_generation;
+        search_snippets.resize(notes.size());
+    }
+    void search_tick() {
+        if(mode!=M_LIST) { if(search_file || search_cursor) cancel_search(); return; }
+        if(search_changed && (unsigned)(now_ms()-search_changed)>=300) search_changed=0;
+        if(search_changed) return;
+        if(!search_mode_text || search_field.text().empty() || search_cursor>=notes.size()) return;
+        // Only inspect the first 50 entries in the bounded current index.
+        if(search_cursor>=NotesSearch::MaxFiles) { search_cursor=notes.size(); return; }
+        if(!search_file) {
+            const std::string &p=notes[search_cursor].path; search_file=std::fopen(p.c_str(),"rb");
+            if(!search_file) { search_incomplete=true; ++search_cursor; search_reader.file_bytes=0; return; }
+        }
+        char b[4096]; size_t n=std::fread(b,1,sizeof b,search_file);
+        if(n) {
+            if(!NotesSearch::consume(search_reader,search_generation,b,n,sizeof b)) { search_incomplete=true; std::fclose(search_file); search_file=nullptr; ++search_cursor; search_reader.file_bytes=0; return; }
+            if(search_reader.pending.find('\0')!=std::string::npos) { search_incomplete=true; search_reader.pending.clear(); }
+        }
+        if(n<sizeof b) {
+            if(std::ferror(search_file)) search_incomplete=true;
+            std::fclose(search_file); search_file=nullptr;
+            if(!search_reader.pending.empty() && NotesSearch::contains(search_reader.pending,search_field.text())) {
+                int i=(int)search_cursor; if(std::find(search_name_results.begin(),search_name_results.end(),i)==search_name_results.end()) search_text_results.push_back(i);
+                size_t at=NotesSearch::fold(search_reader.pending).find(NotesSearch::fold(search_field.text()));
+                size_t start=at>36?at-36:0; search_snippets[i]=search_reader.pending.substr(start,100);
+            }
+            ++search_cursor; search_reader.file_bytes=0; search_reader.pending.clear();
+        }
     }
 
     void open_note(const std::string &p) {
@@ -1408,7 +1454,11 @@ struct Notes : ScreenView {
             int px = enter ? 14 : (k.act == K_CHAR ? 16 : 12);
             int flags = TF_CENTER | (enter ? TF_BOLD : 0);
             g.rect(k.x, k.y, k.w, k.h, fill);
-            g.text(k.x + k.w / 2, k.y + (k.h - px) / 2 - 1, k.label, px, col, flags);
+            // Input already uses the shifted codepoint; the label must follow
+            // so the keyboard does not look like it will type lowercase.
+            std::string label = (shift && k.act == K_CHAR) ? upper_cp(k.label)
+                                                           : k.label;
+            g.text(k.x + k.w / 2, k.y + (k.h - px) / 2 - 1, label, px, col, flags);
         }
     }
 
@@ -1518,21 +1568,26 @@ struct Notes : ScreenView {
         ui_bg(g);
 
         g.text(24, 42, "Все заметки", 24, theme.fg, TF_LIGHT);
-        std::string sub = notes_count((int)notes.size()) + " · по времени";
+        std::string sub = search_field.text().empty()
+            ? ru_count((long)notes.size(), "заметка", "заметки", "заметок") + " · по времени"
+            : ru_count((long)visible_notes().size(), "результат", "результата", "результатов");
+        if(search_incomplete) sub += " · результаты неполные";
         g.text(24, 72, sub, 11, theme.dim);
         icon(g, "close", 432, 53, 20, theme.fg);
         g.hline(0, 96, g.cv.w, theme.line2);
 
-        g.rect(24, 104, 206, 44, theme.surf);
-        g.text(36, 110, "+ Новый", 14, theme.fg);
-        g.rect(238, 104, 218, 44, theme.surf);
-        g.text(254, 110, "Открыть…", 14, theme.accent);
-        g.hline(0, 148, g.cv.w, theme.line2);
+        g.rect(16,104,320,44,theme.surf); g.text(26,110, search_field.text().empty()?"Поиск по заметкам":g.fit(search_field.text(),14,280),14,search_field.text().empty()?theme.dim:theme.fg);
+        g.rect(340,104,124,44,theme.surf); g.text(402,116,search_mode_text?"Имя + текст":"Имя",12,theme.accent,TF_CENTER);
+        if(!search_field.text().empty()) g.text(326,114,"×",20,theme.accent,TF_CENTER);
+        g.rect(24,152,206,44,theme.surf); g.text(36,158,"+ Новый",14,theme.fg);
+        g.rect(238,152,218,44,theme.surf); g.text(254,158,"Открыть…",14,theme.accent);
+        g.hline(0,196,g.cv.w,theme.line2);
 
+        const std::vector<int> visible = visible_notes();
         for (int i = 0; i < LIST_ROWS; i++) {
-            int idx = notes_top + i;
-            if (idx >= (int)notes.size()) break;
-            const NoteEnt &e = notes[(size_t)idx];
+            int vi=notes_top+i;
+            if (vi >= (int)visible.size()) break;
+            int idx=visible[(size_t)vi]; const NoteEnt &e = notes[(size_t)idx];
             int y = LIST_Y + i * LIST_ROW_H;
             bool cur = e.path == path;
             if (cur) g.rect(0, y, 480, LIST_ROW_H, theme.sel);
@@ -1543,20 +1598,20 @@ struct Notes : ScreenView {
             std::string meta = fmt_size(e.size) + " · " + fmt_date(e.mtime);
             if (e.dup) meta += " · " + disp_path(e.dir);
             g.text(54, y + 27, g.fit(meta, 11, 350), 11, theme.dim);
-            if (!e.preview.empty())
-                g.text(54, y + 43, g.fit(e.preview, 12, 356), 12, theme.dim);
+            const std::string &snippet=search_snippets.size()>(size_t)idx && !search_snippets[(size_t)idx].empty()?search_snippets[(size_t)idx]:e.preview;
+            if (!snippet.empty()) g.text(54,y+43,g.fit(snippet,12,356),12,theme.dim);
             for (int d = 0; d < 3; d++)
                 g.rect(452, y + 24 + d * 6, 3, 3, theme.dim);
             g.hline(0, y + LIST_ROW_H - 1, g.cv.w, theme.line2);
         }
 
-        if (notes.empty()) {
-            g.text(240, 300, "Заметок нет", 18, theme.dim, TF_CENTER);
-            g.text(240, 328, "«+ Новый» создаст первую", 12, theme.dim, TF_CENTER);
+        if (visible_notes().empty()) {
+            g.text(240, 340, notes.empty()?"Заметок нет":"Совпадений нет",18,theme.dim,TF_CENTER);
         }
 
-        g.text(24, 746, g.fit("тап — открыть · точки — переименовать/удалить", 11, 440),
+        g.text(24, 746, g.fit(search_kb_open?"клавиатура поиска · × — очистить":"тап — открыть · точки — переименовать/удалить", 11, 440),
                11, theme.dim);
+        if(search_kb_open) search_keyboard.draw(g);
     }
 
     void draw_actions(Gfx &g) {
@@ -1783,7 +1838,13 @@ struct Notes : ScreenView {
             mode = M_EDIT;
             return true;
         }
-        if (y >= 104 && y < 148) {
+        if (hit(x,y,16,104,320,44)) {
+            if(x>=296 && !search_field.text().empty()) search_field.clear();
+            else search_kb_open=true;
+            begin_search(); return true;
+        }
+        if (hit(x,y,340,104,124,44)) { search_mode_text=!search_mode_text; begin_search(); return true; }
+        if (y >= 152 && y < 196) {
             if (x < 234) {
                 create_in(parent_dir(path));
                 return true;
@@ -1793,10 +1854,17 @@ struct Notes : ScreenView {
                 return true;
             }
         }
+        if(search_kb_open && y>=512) { InputEvent e=search_keyboard.hit(x,y);
+            if(e.action==InputAction::Character) search_field.insert(e.codepoint);
+            else if(e.action==InputAction::Space) search_field.insert(' ');
+            else if(e.action==InputAction::Backspace) search_field.backspace();
+            else if(e.action==InputAction::Cancel) search_kb_open=false;
+            begin_search(); return true;
+        }
         if (y >= LIST_Y && y < LIST_Y + LIST_ROWS * LIST_ROW_H) {
             int i = (y - LIST_Y) / LIST_ROW_H;
-            int idx = notes_top + i;
-            if (idx >= 0 && idx < (int)notes.size()) {
+            const std::vector<int> visible=visible_notes(); int vi=notes_top+i;
+            if (vi >= 0 && vi < (int)visible.size()) { int idx=visible[(size_t)vi];
                 if (x >= 424) {
                     dlg_idx = idx;
                     mode = M_ACTIONS;
@@ -1842,7 +1910,9 @@ struct Notes : ScreenView {
             return true;
         }
         for (const Key &k : keys) {
-            if (!hit(x, y, k.x, k.y, k.w, k.h)) continue;
+            // Add the neighboring half-gap to each keyboard hit target.
+            if (!hit(x, y, k.x - KB_GAP / 2, k.y,
+                     k.w + KB_GAP, k.h)) continue;
             press_rename(k);
             return true;
         }
@@ -1879,7 +1949,9 @@ struct Notes : ScreenView {
             return true;
         }
         for (const Key &k : keys) {
-            if (!hit(x, y, k.x, k.y, k.w, k.h)) continue;
+            // Add the neighboring half-gap to each keyboard hit target.
+            if (!hit(x, y, k.x - KB_GAP / 2, k.y,
+                     k.w + KB_GAP, k.h)) continue;
             press(k);
             return true;
         }
@@ -1976,6 +2048,11 @@ struct Notes : ScreenView {
                 return true;
             }
             if (mode == M_LIST) {
+                if(search_kb_open) {
+                    if(ksym==XK_BackSpace) search_field.backspace();
+                    else if(ksym==XK_Escape) search_kb_open=false;
+                    begin_search(); return true;
+                }
                 if (ksym == XK_Up || ksym == XK_Page_Up) {
                     if (notes_top > 0) notes_top--;
                     return true;
@@ -2020,10 +2097,11 @@ struct Notes : ScreenView {
     }
 
     // One tick per second while dirty lets autosave fire after the 2 s debounce.
-    bool animated() const override { return dirty; }
+    bool animated() const override { return dirty || search_changed || search_active(); }
 
     void tick(unsigned now) override {
         if (dirty && (unsigned)(now - last_edit) >= 2000) save_note(true);
+        search_tick();
     }
 
     void on_show() override {

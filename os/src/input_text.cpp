@@ -115,15 +115,25 @@ void KbModel::draw(Gfx &g) const {
         int n=row == 4 ? 5 : row_count(row,language_,layer_), y=row_y(row);
         for(int i=0;i<n;i++) {
             int x=i*480/n, w=(i+1)*480/n-x;
-            g.rect(x+2,y,w-4,50,theme.surf2); g.frame(x+2,y,w-4,50,theme.line2);
+            const bool shift_key = row == 0 && i == 2;
+            g.rect(x+2,y,w-4,50, shift_key && shift_ ? theme.accent : theme.surf2);
+            g.frame(x+2,y,w-4,50,theme.line2);
             std::string label;
-            if(row==0) label=top[i];
+            int fs = 15;
+            if(row==0) { label=top[i]; fs=12; }
             else if(row==4) {
-                static const char *wide[5]={"←","⌫","ПРОБЕЛ","OK","ОТМЕНА"};
-                label=wide[i];
+                static const char *wide[5]={"←","DEL","ПРОБЕЛ","OK","ОТМЕНА"};
+                label=wide[i]; fs=13;
             }
-            else label=utf8(row_codepoint(row,i,language_,layer_));
-            g.text(x+w/2,y+18,label,11,theme.fg,TF_CENTER);
+            else {
+                // Show the character that the next tap will insert: shift is
+                // single-shot, so the labels must follow it visually.
+                unsigned cp = row_codepoint(row,i,language_,layer_);
+                if (shift_ && cp >= 'a' && cp <= 'z') cp -= 32;
+                if (shift_ && cp >= 0x0430 && cp <= 0x044f) cp -= 0x20;
+                label=utf8(cp);
+            }
+            g.text(x+w/2,y+18,label,fs,theme.fg,TF_CENTER);
         }
     }
 }

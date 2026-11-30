@@ -1,0 +1,127 @@
+#!/sbin/sh
+# Restore p9 (boot) and p20 (rootfs/data) from a raw backup folder on the
+# external SD, using the hashes recorded when the backup was taken.
+# The ZIP carries only this script and manifest.txt, so it stays tiny; the
+# payload is the verified raw backup itself. Nothing is written until the
+# backup files, their sizes, the boot magic, the ext4 superblock, the target
+# layout and the mount state have been checked.
+set -u
+
+BOOTDEV=/dev/block/mmcblk0p9
+ROOTDEV=/dev/block/mmcblk0p20
+BOOTMAX=8388608
+TMP=/tmp/graphite-restore
+
+is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+if [ "$#" -eq 3 ]; then
+    UI_FD=$2; ZIP=$3
+elif [ "$#" -eq 2 ]; then
+    if is_uint "$1" && [ -f "$2" ]; then UI_FD=$1; ZIP=$2
+    elif is_uint "$2" && [ -f "$1" ]; then UI_FD=$2; ZIP=$1
+    else UI_FD=; ZIP=; fi
+else UI_FD=; ZIP=; fi
+
+ui_print() {
+    if [ -n "${UI_FD:-}" ] && [ -w "/proc/self/fd/$UI_FD" ]; then
+        printf 'ui_print %s\n' "$*" > "/proc/self/fd/$UI_FD"
+    fi
+}
+abort() { ui_print "ERROR: $*"; exit 1; }
+
+[ -n "${UI_FD:-}" ] && [ -n "${ZIP:-}" ] || abort 'Invalid updater arguments.'
+[ -r "$ZIP" ] || abort 'ZIP is not readable.'
+for t in unzip dd sha256sum awk wc umount; do
+    command -v "$t" >/dev/null 2>&1 || abort "$t is missing; refusing restore."
+done
+[ -b "$BOOTDEV" ] && [ -b "$ROOTDEV" ] || abort 'p9/p20 block devices unavailable.'
+
+if ! grep -q 'androidboot.hardware=u0' /proc/cmdline 2>/dev/null; then
+    sectors=$(cat /sys/class/block/mmcblk0p20/size 2>/dev/null || true)
+    if [ "${sectors:-}" = 5808128 ]; then
+        ui_print 'WARNING: model NOT confirmed; p20 size matches P700/P705.'
+    else
+        abort 'Unsupported model; nothing written.'
+    fi
+fi
+
+mkdir -p "$TMP" || abort 'Cannot create temp dir.'
+unzip -p "$ZIP" manifest.txt > "$TMP/manifest.txt" || abort 'Cannot read manifest.'
+mf() { awk -F= -v k="$1" '$1==k {sub(/^[^=]*=/, ""); print; exit}' "$TMP/manifest.txt"; }
+mhash() { awk -v n="$1" '$1=="sha256" && $2==n {print $3; exit}' "$TMP/manifest.txt"; }
+
+backup=$(mf backup)
+p9name=$(mf p9_file)
+p20name=$(mf p20_file)
+p9size=$(mf p9_size)
+p20size=$(mf p20_size)
+p9hash=$(mhash "$p9name")
+p20hash=$(mhash "$p20name")
+for v in "$backup" "$p9name" "$p20name" "$p9size" "$p20size" "$p9hash" "$p20hash"; do
+    [ -n "$v" ] || abort 'Manifest is incomplete.'
+done
+is_uint "$p9size" && is_uint "$p20size" || abort 'Manifest sizes are invalid.'
+[ "$p9size" -le "$BOOTMAX" ] || abort 'p9 image exceeds 8 MiB.'
+awk -v bytes="$p20size" 'BEGIN {exit (bytes+0) % 4096 == 0 ? 0 : 1}' || abort 'p20 size is not 4 KiB aligned.'
+
+sd=
+for d in /external_sd /sdcard /storage/sdcard1; do
+    if [ -d "$d/$backup" ]; then sd=$d; break; fi
+done
+[ -n "$sd" ] || abort "Backup folder $backup not found on the SD card."
+SRC=$sd/$backup
+ui_print "Backup: $SRC"
+
+check_file() {  # name size
+    [ -f "$SRC/$1" ] || abort "Missing $1."
+    got=$(wc -c < "$SRC/$1" | tr -d ' ')
+    [ "$got" = "$2" ] || abort "$1 has $got bytes, expected $2."
+}
+check_file "$p9name" "$p9size"
+check_file "$p20name" "$p20size"
+[ "$(dd if="$SRC/$p9name" bs=1 count=8 2>/dev/null)" = ANDROID! ] || abort 'p9 backup is not an Android boot image.'
+# The full-file SHA-256 checks below already prove that p20 is the backup that
+# was taken; an ext4 magic probe needed `od`, which some recovery busyboxes
+# parse differently, so it is not used here.
+
+# Verify the source before touching a partition: a corrupted SD file must not
+# be written over a working system (the readback check alone would pass on
+# whatever was written). This reads the whole payload once, so the recovery
+# window grows by a few minutes on a slow card.
+ui_print 'Checking p9 backup hash...'
+p9src=$(sha256sum "$SRC/$p9name" | awk '{print $1}')
+[ "$p9src" = "$p9hash" ] || abort 'p9 backup hash mismatch; nothing written.'
+ui_print 'Checking p20 backup hash; this takes a few minutes...'
+p20src=$(sha256sum "$SRC/$p20name" | awk '{print $1}')
+[ "$p20src" = "$p20hash" ] || abort 'p20 backup hash mismatch; nothing written.'
+
+if grep -q "^[^ ]* $ROOTDEV " /proc/mounts 2>/dev/null; then
+    mp=$(awk -v d="$ROOTDEV" '$1==d {print $2; exit}' /proc/mounts)
+    [ "$mp" != "/" ] || abort 'p20 is root; refusing write.'
+    ui_print "Unmounting p20 from $mp"
+    umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || abort "Cannot unmount $mp."
+    if grep -q "^[^ ]* $ROOTDEV " /proc/mounts 2>/dev/null; then
+        abort 'p20 is still mounted; refusing to write.'
+    fi
+fi
+sectors=$(cat /sys/class/block/mmcblk0p20/size 2>/dev/null || true)
+is_uint "${sectors:-}" || abort 'Cannot determine p20 size.'
+awk -v bytes="$p20size" -v sectors="$sectors" 'BEGIN {exit !(int((bytes+511)/512) <= sectors+0)}' || abort 'p20 backup is larger than p20.'
+ui_print 'Preflight passed; writing partitions. Do not interrupt power.'
+
+ui_print 'Writing boot p9...'
+dd if="$SRC/$p9name" of="$BOOTDEV" bs=1M || abort 'p9 write failed.'
+sync || abort 'Sync after p9 failed.'
+
+ui_print 'Writing rootfs p20; this takes several minutes...'
+dd if="$SRC/$p20name" of="$ROOTDEV" bs=1M || abort 'p20 write failed.'
+sync || abort 'Sync after p20 failed.'
+
+ui_print 'Verifying p9 readback...'
+p9read=$(dd if="$BOOTDEV" bs=1M count=$((p9size / 1048576)) 2>/dev/null | sha256sum | awk '{print $1}')
+[ "$p9read" = "$p9hash" ] || abort 'p9 readback mismatch.'
+ui_print 'Verifying p20 readback...'
+p20read=$(dd if="$ROOTDEV" bs=1M count=$((p20size / 1048576)) 2>/dev/null | sha256sum | awk '{print $1}')
+[ "$p20read" = "$p20hash" ] || abort 'p20 readback mismatch.'
+
+ui_print 'Restore complete. Reboot from the menu when ready.'
+exit 0

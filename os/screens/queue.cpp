@@ -1,9 +1,12 @@
 #include "graphite.h"
 #include "mpd.h"
+#include "format.h"
 
 #include <X11/XF86keysym.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <cstdlib>
 #include <string>
 
 namespace {
@@ -46,26 +49,14 @@ std::string song_title(const MpdSong &s) {
     return n.empty() ? "—" : n;
 }
 
-const char *track_word(int n) {
-    int m10 = n % 10;
-    int m100 = n % 100;
-    if (m10 == 1 && m100 != 11) return "ТРЕК";
-    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return "ТРЕКА";
-    return "ТРЕКОВ";
-}
-
 std::string queue_summary(const std::vector<MpdSong> &q) {
     int total = 0;
     for (const MpdSong &s : q)
         if (s.time > 0) total += s.time;
-    char buf[96];
+    std::string count = ru_count((long)q.size(), "ТРЕК", "ТРЕКА", "ТРЕКОВ");
     if (total > 0)
-        std::snprintf(buf, sizeof(buf), "%d %s · %s", (int)q.size(),
-                      track_word((int)q.size()), fmt_time(total).c_str());
-    else
-        std::snprintf(buf, sizeof(buf), "%d %s", (int)q.size(),
-                      track_word((int)q.size()));
-    return buf;
+        return count + " · " + fmt_time(total);
+    return count;
 }
 
 // 0 = title, 1..3 = right-hand tabs (left to right).
@@ -101,6 +92,13 @@ struct Queue : ScreenView {
     bool scroll_init_ = false;
     int swipe_ = 0;
     TabZone tabs_[3];
+    int action_idx_ = -1;
+
+    Queue() {
+        const char *preview = std::getenv("GS_DEMO_ACTIONS");
+        if (preview && *preview && std::strcmp(preview, "0") != 0 &&
+            std::getenv("GS_DEMO")) action_idx_ = 0;
+    }
 
     const char *id() const override { return "queue"; }
     bool animated() const override { return true; }
@@ -184,6 +182,19 @@ struct Queue : ScreenView {
                          440),
                    15, theme.dim, TF_CENTER);
         }
+        if (action_idx_ >= 0) draw_actions(g);
+    }
+
+    void draw_actions(Gfx &g) {
+        const int top = 800 - 4 * 48;
+        g.rect(0, top, 480, 4 * 48, theme.bg);
+        g.hline(0, top, 480, theme.line2);
+        const char *labels[] = {"Играть", "Следующим", "В очередь", "Отмена"};
+        for (int i = 0; i < 4; ++i) {
+            int y = top + i * 48;
+            if (i) g.hline(24, y, 432, theme.line2);
+            g.text(24, y + 16, labels[i], 14, i == 3 ? theme.dim : theme.fg);
+        }
     }
 
     void draw_row(Gfx &g, int y, const MpdSong &s, int index, bool cur) {
@@ -208,6 +219,19 @@ struct Queue : ScreenView {
 
     bool tap(int x, int y) override {
         MpdClient &m = mpd_client();
+        if (action_idx_ >= 0) {
+            int top = 800 - 4 * 48;
+            if (y < top) { action_idx_ = -1; return true; }
+            int act = (y - top) / 48, idx = action_idx_;
+            action_idx_ = -1;
+            if (act == 3) return true;
+            if (idx < 0 || idx >= (int)m.queue().size()) return true;
+            const MpdSong &s = m.queue()[idx];
+            if (act == 0) m.play(s.pos >= 0 ? s.pos : idx);
+            else if (act == 1) { m.queue_next(s.file); app.toast("Будет следующим"); }
+            else { m.queue_add(s.file); app.toast("Добавлено в очередь"); }
+            return true;
+        }
         int tab = pivot_hit(tabs_, x, y);
         if (tab == 1) { app.replace("player"); return true; }
         if (tab == 2) { app.push("library"); return true; }
@@ -236,6 +260,15 @@ struct Queue : ScreenView {
             }
         }
         return false;
+    }
+
+    bool longtap(int x, int y) override {
+        (void)x;
+        if (y < LIST_TOP) return false;
+        int idx = (scroll_ + y - LIST_TOP) / ROW_H;
+        if (idx < 0 || idx >= (int)mpd_client().queue().size()) return false;
+        action_idx_ = idx;
+        return true;
     }
 
     bool drag(int x, int y, int dx, int dy) override {
@@ -277,7 +310,7 @@ struct Queue : ScreenView {
             if (v > 100) v = 100;
             m.setvol(v);
             char buf[24];
-            std::snprintf(buf, sizeof(buf), "VOL %d%%", v);
+            std::snprintf(buf, sizeof(buf), "Громкость %d%%", v);
             app.toast(buf, 1500);
             return true;
         }

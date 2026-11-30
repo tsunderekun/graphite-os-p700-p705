@@ -8,10 +8,53 @@ LOG=/var/log/graphite-session.log
 } >>"$LOG" 2>&1
 
 /usr/local/bin/fbset16 16 || exec /usr/local/bin/lp7player
+
+# ---- restart-loop guard -------------------------------------------------
+# A crash right after start leads to player -> session-shell -> X again. Three
+# starts inside 10 min with the previous one under 60 s means "loop": stay in
+# the player instead of burning the panel with another X bring-up.
+STARTS=/run/graphite-session.starts
+[ -d /run ] || STARTS=/tmp/graphite-session.starts
+NOW=$(date +%s 2>/dev/null)
+case "$NOW" in ''|*[!0-9]*) NOW=0 ;; esac
+PREV=0
+RECENT=0
+if [ "$NOW" -gt 0 ] && [ -r "$STARTS" ]; then
+    while read -r TS; do
+        case "$TS" in ''|*[!0-9]*) continue ;; esac
+        if [ $((NOW - TS)) -gt 600 ]; then continue; fi
+        RECENT=$((RECENT + 1))
+        if [ "$TS" -gt "$PREV" ]; then PREV=$TS; fi
+    done <"$STARTS"
+fi
+if [ "$NOW" -gt 0 ] && [ "$RECENT" -ge 2 ] && [ "$PREV" -gt 0 ] &&
+   [ "$PREV" -le "$NOW" ] && [ $((NOW - PREV)) -lt 60 ]; then
+    echo "restart loop: $RECENT start(s) in 10 min, previous $((NOW - PREV)) s ago; X not started, player" >>"$LOG"
+    printf '%s\n' "$NOW" >>"$STARTS" 2>/dev/null
+    exec /usr/local/bin/lp7player
+fi
+printf '%s\n' "$NOW" >>"$STARTS" 2>/dev/null
+
 BRIGHTNESS=$(sed -n 's/^brightness=\([0-9][0-9]*\)$/\1/p' /etc/lgtest-settings 2>/dev/null | head -n 1)
 case "$BRIGHTNESS" in ''|*[!0-9]*) BRIGHTNESS=150 ;; esac
 [ "$BRIGHTNESS" -le 255 ] || BRIGHTNESS=255
 echo "$BRIGHTNESS" > /sys/class/leds/lcd-backlight/brightness 2>/dev/null
+
+# btnlight=on/off -> 255/0. A missing node is not fatal (old kernels/trees).
+BTN=$(sed -n 's/^btnlight=\(.*\)$/\1/p' /etc/lgtest-settings 2>/dev/null | head -n 1)
+case "$BTN" in
+    on|255|1) BTN=255 ;;
+    off|0) BTN=0 ;;
+    *) BTN= ;;
+esac
+if [ -n "$BTN" ]; then
+    if [ -e /sys/class/leds/button-backlight/brightness ]; then
+        echo "$BTN" > /sys/class/leds/button-backlight/brightness 2>/dev/null ||
+            echo "button-backlight: write failed" >>"$LOG"
+    else
+        echo "button-backlight: node missing, skip" >>"$LOG"
+    fi
+fi
 
 # clean leftovers from a previous session
 killall graphite-shell 2>/dev/null
@@ -22,50 +65,44 @@ if ! pidof Xorg >/dev/null; then
 fi
 sleep 0.5
 
-# GRAPHITE_XAUTH=0 is an explicit development escape hatch. If xauth is not
-# installed, retain the legacy behavior so development/host setups still boot.
+# X must never be started without an authorization cookie.
 AUTH=/run/graphite/Xauthority
-XAUTH_MODE=auth
 if [ "${GRAPHITE_XAUTH:-1}" = 0 ]; then
-    XAUTH_MODE=legacy
-    echo "WARNING: GRAPHITE_XAUTH=0; starting X without access control (-ac)" >>"$LOG"
-elif ! command -v xauth >/dev/null 2>&1; then
-    XAUTH_MODE=legacy
-    echo "WARNING: xauth missing; starting X without access control (-ac)" >>"$LOG"
-else
-    OLDUMASK=$(umask)
-    umask 077
-    if ! mkdir -p /run/graphite || ! chown root:10000 /run/graphite ||
-       ! chmod 0750 /run/graphite; then
-        umask "$OLDUMASK"
-        echo "Cannot prepare Xauthority directory, falling back to player" >>"$LOG"
-        exec /usr/local/bin/lp7player
-    fi
-    rm -f "$AUTH"
-    COOKIE=$(python3 -c 'import os;print(os.urandom(16).hex())' 2>/dev/null) || COOKIE=
-    if [ "${#COOKIE}" -ne 32 ] || ! xauth -f "$AUTH" add :0 MIT-MAGIC-COOKIE-1 "$COOKIE" >/dev/null 2>&1; then
-        unset COOKIE
-        umask "$OLDUMASK"
-        rm -f "$AUTH"
-        echo "Cannot create Xauthority, falling back to player" >>"$LOG"
-        exec /usr/local/bin/lp7player
-    fi
-    unset COOKIE
-    if ! chown root:10000 "$AUTH" || ! chmod 0640 "$AUTH"; then
-        umask "$OLDUMASK"
-        rm -f "$AUTH"
-        echo "Cannot set Xauthority permissions, falling back to player" >>"$LOG"
-        exec /usr/local/bin/lp7player
-    fi
-    umask "$OLDUMASK"
+    echo "WARNING: GRAPHITE_XAUTH=0 is not permitted; falling back to player" >>"$LOG"
+    exec /usr/local/bin/lp7player
 fi
+if ! command -v xauth >/dev/null 2>&1; then
+    echo "xauth missing; refusing to start X, falling back to player" >>"$LOG"
+    exec /usr/local/bin/lp7player
+fi
+OLDUMASK=$(umask)
+umask 077
+if ! mkdir -p /run/graphite || ! chown root:10000 /run/graphite ||
+   ! chmod 0750 /run/graphite; then
+    umask "$OLDUMASK"
+    echo "Cannot prepare Xauthority directory, falling back to player" >>"$LOG"
+    exec /usr/local/bin/lp7player
+fi
+rm -f "$AUTH"
+COOKIE=$(python3 -c 'import os;print(os.urandom(16).hex())' 2>/dev/null) || COOKIE=
+if [ "${#COOKIE}" -ne 32 ] || ! xauth -f "$AUTH" add :0 MIT-MAGIC-COOKIE-1 "$COOKIE" >/dev/null 2>&1; then
+    unset COOKIE
+    umask "$OLDUMASK"
+    rm -f "$AUTH"
+    echo "Cannot create Xauthority, falling back to player" >>"$LOG"
+    exec /usr/local/bin/lp7player
+fi
+unset COOKIE
+if ! chown root:10000 "$AUTH" || ! chmod 0640 "$AUTH"; then
+    umask "$OLDUMASK"
+    rm -f "$AUTH"
+    echo "Cannot set Xauthority permissions, falling back to player" >>"$LOG"
+    exec /usr/local/bin/lp7player
+fi
+umask "$OLDUMASK"
 
 if [ ! -S /tmp/.X11-unix/X0 ]; then
-    if [ "$XAUTH_MODE" = auth ]; then
-        X :0 -nolisten tcp -auth "$AUTH" vt1 -logfile /var/log/Xorg.0.log >>"$LOG" 2>&1 &
-    else
-        X :0 -nolisten tcp -ac vt1 -logfile /var/log/Xorg.0.log >>"$LOG" 2>&1 &
-    fi
+    X :0 -nolisten tcp -auth "$AUTH" vt1 -logfile /var/log/Xorg.0.log >>"$LOG" 2>&1 &
     i=0
     while [ ! -S /tmp/.X11-unix/X0 ] && [ $i -lt 20 ]; do
         sleep 1; i=$((i+1))
@@ -78,7 +115,7 @@ if [ ! -S /tmp/.X11-unix/X0 ]; then
 fi
 
 export DISPLAY=:0
-if [ "$XAUTH_MODE" = auth ]; then export XAUTHORITY="$AUTH"; else unset XAUTHORITY; fi
+export XAUTHORITY="$AUTH"
 export HOME=/home/user
 export XDG_CONFIG_HOME=/home/user/.config
 export XDG_CACHE_HOME=/home/user/.cache
@@ -98,8 +135,17 @@ if ! kill -0 "$PAN_PID" 2>/dev/null; then
     fi
 fi
 
+SHELL_T0=$(date +%s 2>/dev/null)
+case "$SHELL_T0" in ''|*[!0-9]*) SHELL_T0=0 ;; esac
 /usr/local/bin/graphite-shell >>"$LOG" 2>&1
 RC=$?
+SHELL_T1=$(date +%s 2>/dev/null)
+case "$SHELL_T1" in ''|*[!0-9]*) SHELL_T1=0 ;; esac
+if [ "$SHELL_T0" -gt 0 ] && [ "$SHELL_T1" -gt "$SHELL_T0" ] &&
+   [ $((SHELL_T1 - SHELL_T0)) -ge 60 ]; then
+    : >"$STARTS" 2>/dev/null
+    echo "shell lived $((SHELL_T1 - SHELL_T0)) s; restart counter cleared" >>"$LOG"
+fi
 echo "graphite-shell exited rc=$RC, falling back to player" >>"$LOG"
 
 killall fbpan-ng 2>/dev/null

@@ -16,6 +16,8 @@
 #include "graphite.h"
 #include "input.h"
 #include "screens.h"
+#include "files_search.h"
+#include "mime.h"
 
 #include <X11/keysym.h>
 #include <X11/XF86keysym.h>
@@ -30,6 +32,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <memory>
 #include <strings.h>
 #include <cctype>
 #include <cerrno>
@@ -114,15 +117,12 @@ unsigned shifted_cp(unsigned long ks, unsigned cp, bool shift_hint) {
 }
 
 // ---------------------------------------------------------------- names/paths
-bool is_openable_name(const std::string &n) {
-    std::string lower = n;
-    for (char &c : lower) c = (char)std::tolower((unsigned char)c);
-    auto ends = [&lower](const char *suffix) {
-        size_t len = std::strlen(suffix);
-        return lower.size() >= len && lower.compare(lower.size() - len, len, suffix) == 0;
-    };
-    return ends(".txt") || ends(".fb2") || ends(".fb2.zip") || ends(".png") ||
-           ends(".jpg") || ends(".jpeg");
+const char *handler_name(FileKind kind) {
+    switch (kind) {
+    case FileKind::Text: case FileKind::Fb2: case FileKind::Fb2Zip: return "reader";
+    case FileKind::Png: case FileKind::Jpeg: return "viewer";
+    default: return nullptr;
+    }
 }
 
 bool is_dot_name(const std::string &n) { return !n.empty() && n[0] == '.'; }
@@ -353,6 +353,10 @@ struct Files : ScreenView {
     bool cut = false;
     bool filtering = false;
     TextField filter_field{120};
+    bool recursive_search = false;
+    uint64_t search_generation = 0;
+    std::unique_ptr<files_search::Scanner> search;
+    files_search::Result search_result;
 
     Clip clip;
     Job job;
@@ -542,7 +546,14 @@ struct Files : ScreenView {
     }
 
     int rows_visible() const { return filtering ? 7 : selecting ? ROWS_SELECT : ROWS_NORMAL; }
+    void update_search() {
+        ++search_generation; search.reset(); search_result = files_search::Result();
+        if (filtering && recursive_search && filter_field.text().size() >= 2) {
+            search.reset(new files_search::Scanner(path, filter_field.text(), search_generation));
+        }
+    }
     int total_rows() const {
+        if (recursive_search) return (int)search_result.paths.size() + 1;
         if (!filtering || filter_field.text().empty()) return (int)ents.size() + 1;
         int n=1; for (const Ent &e:ents) if (strcasestr(e.name.c_str(),filter_field.text().c_str())) ++n;
         return n;
@@ -572,6 +583,7 @@ struct Files : ScreenView {
     }
 
     void enter(const std::string &name) {
+        search.reset(); ++search_generation;
         std::string old = path;
         std::string np = join_path(path, name);
         if (!load(np)) {
@@ -579,7 +591,7 @@ struct Files : ScreenView {
             return;
         }
         path = norm_dir(np);
-        filter_field.clear(); filtering = false;
+        filter_field.clear(); filtering = false; recursive_search = false;
         hist.push_back(old);
         scroll = 0;
         selecting = false;
@@ -589,6 +601,7 @@ struct Files : ScreenView {
     }
 
     void up() {
+        search.reset(); ++search_generation;
         std::string old = path;
         std::string np;
         if (!hist.empty()) {
@@ -602,7 +615,7 @@ struct Files : ScreenView {
             return;
         }
         path = norm_dir(np);
-        filter_field.clear(); filtering = false;
+        filter_field.clear(); filtering = false; recursive_search = false;
         (void)old;
         scroll = 0;
         selecting = false;
@@ -689,6 +702,7 @@ struct Files : ScreenView {
         int i = (y - LIST_Y) / ROW_H;
         int idx = top_row() + i;
         if (idx >= total_rows()) return -1;
+        if(recursive_search) return idx;
         if (!filtering) return idx;
         std::vector<int> vi=visible_indices();
         if(idx<0 || (size_t)idx>=vi.size()) return -1;
@@ -696,6 +710,7 @@ struct Files : ScreenView {
     }
 
     std::vector<int> visible_indices() const {
+        if (recursive_search) { std::vector<int> r; for(size_t i=0;i<search_result.paths.size();++i) r.push_back((int)i); return r; }
         std::vector<int> out;
         const std::string &q = filter_field.text();
         out.push_back(-1); // parent row
@@ -1282,12 +1297,9 @@ struct Files : ScreenView {
         props_free = free_str.empty() ? free_at(path) : free_str;
         if (props_folder || S_ISDIR(st.st_mode)) {
             props_open = "—";
-        } else if (is_openable_name(props_path)) {
-            std::string lower = props_path;
-            for (char &c : lower) c = (char)std::tolower((unsigned char)c);
-            bool image = (lower.size() >= 4 && (lower.compare(lower.size()-4,4,".png")==0 || lower.compare(lower.size()-4,4,".jpg")==0)) ||
-                         (lower.size() >= 5 && lower.compare(lower.size()-5,5,".jpeg")==0);
-            props_open = image ? "Просмотрщик" : "Читалка";
+        } else if (handler_name(mime_detect(props_path))) {
+            props_open = std::strcmp(handler_name(mime_detect(props_path)), "viewer") == 0
+                             ? "Просмотрщик" : "Читалка";
             props_text = true;
         } else if (!props_folder && props_type != "Папка") {
             props_open = "Нет приложения";
@@ -1378,23 +1390,42 @@ struct Files : ScreenView {
         }
         icon(g, "back", 15, hy + 21, 22, theme.fg);
         if (filtering) {
-            g.rect(60, hy + 8, 236, 48, theme.surf2); g.frame(60, hy + 8, 236, 48, theme.line2);
-            g.text(70, hy + 24, filter_field.text().empty() ? "Фильтр…" : filter_field.text(), 14,
+            g.rect(60, hy + 8, 180, 48, theme.surf2); g.frame(60, hy + 8, 180, 48, theme.line2);
+            g.text(68, hy + 24, filter_field.text().empty() ? "Фильтр…" : filter_field.text(), 14,
                    filter_field.text().empty() ? theme.dim : theme.fg);
-            g.text(292, hy + 22, "×", 18, theme.dim, TF_CENTER);
+            g.rect(242,hy+8,124,48,theme.surf2); g.frame(242,hy+8,124,48,theme.line2);
+            g.text(304,hy+24,g.fit(recursive_search?"В подпапках":"Эта папка",11,110),11,recursive_search?theme.accent:theme.fg,TF_CENTER);
+            g.text(382, hy + 22, "×", 18, theme.dim, TF_CENTER);
         } else {
             g.text(60, hy + 10, "Файлы", 24, theme.fg, TF_LIGHT);
             g.text(60, hy + 40, g.fit(crumb_path(), 11, 250), 11, theme.dim);
+            g.text(340, hy + 24, sort_label(sort_mode), 11, theme.dim, TF_CENTER);
+            g.text(398, hy + 24, "СКР", 11, show_hidden ? theme.accent : theme.dim,
+                   TF_CENTER);
+            g.text(446, hy + 18, "···", 20, theme.dim, TF_CENTER);
         }
 
-        g.text(340, hy + 24, sort_label(sort_mode), 11, theme.dim, TF_CENTER);
-        g.text(398, hy + 24, "СКР", 11, show_hidden ? theme.accent : theme.dim,
-               TF_CENTER);
-        g.text(446, hy + 18, "···", 20, theme.dim, TF_CENTER);
         g.hline(0, LIST_Y - 1, 480, theme.line2);
     }
 
     void draw_rows(Gfx &g) {
+        if(recursive_search) {
+            int vis=rows_visible();
+            for(int i=0;i<vis;i++) { int idx=top_row()+i, y=LIST_Y+i*ROW_H; if(idx >= (int)search_result.paths.size()) break;
+                const std::string &p=search_result.paths[(size_t)idx];
+                g.hline(0,y+ROW_H-1,480,theme.line2);
+                g.text(24,y+8,g.fit(base_of(p),15,420),15,theme.fg);
+                std::string rel=p.compare(0,path.size(),path)==0?p.substr(path.size()):p;
+                g.text(24,y+32,g.fit(rel,11,420),11,theme.dim);
+            }
+            std::string status;
+            if(search && !search_result.done) status="Ищем…";
+            else if(filter_field.text().size()<2) status="Введите запрос";
+            else if(search_result.paths.empty()) status="Совпадений нет";
+            else if(search_result.truncated) status="Показаны первые "+std::to_string(search_result.paths.size())+" · поиск неполный";
+            if(!status.empty()) g.text(240,LIST_Y+vis*ROW_H-22,status,11,theme.dim,TF_CENTER);
+            return;
+        }
         int top = top_row();
         std::vector<int> vi = visible_indices();
         int total = (int)vi.size();
@@ -1670,7 +1701,9 @@ struct Files : ScreenView {
             if (props_text && hit(x, y, 260, 560, 180, 48)) {
                 std::string p = props_path;
                 modal = M_NONE;
-                app.open_file(p);
+                const char *target = handler_name(mime_detect(p));
+                if (target) { app.pending_file = p; app.open(target); }
+                else app.toast("Нет приложения для этого типа");
                 return;
             }
             return;
@@ -1740,13 +1773,14 @@ struct Files : ScreenView {
             else if (x >= 400) select_all_toggle();
             return;
         }
-        if (filtering && x >= 60 && x < 300) return;
-        if (filtering && x >= 276 && x < 320) { filter_field.clear(); scroll=0; return; }
+        if (filtering && x >= 368 && x < 414) { filter_field.clear(); scroll=0; update_search(); return; }
+        if (filtering && x >= 242 && x < 366) { recursive_search=!recursive_search; scroll=0; update_search(); return; }
+        if (filtering && x >= 60 && x < 240) return;
         if (x < 64) {
             app.open("home");
         } else if (x >= 64 && x < 300) {
             filtering = true; filter_field.clear(); scroll = 0;
-        } else if (x >= 300 && x < 370) {
+        } else if (x >= (filtering ? 324 : 300) && x < 370) {
             sort_mode = (sort_mode + 1) % 3;
             resort();
             app.toast((std::string("Сортировка: ") + sort_short(sort_mode)).c_str(),
@@ -1796,8 +1830,8 @@ struct Files : ScreenView {
             if(e.action==InputAction::Character) filter_field.insert(e.codepoint);
             else if(e.action==InputAction::Space) filter_field.insert(' ');
             else if(e.action==InputAction::Backspace) filter_field.backspace();
-            else if(e.action==InputAction::Cancel) filtering=false;
-            scroll=0; return true;
+            else if(e.action==InputAction::Cancel) { filtering=false; recursive_search=false; search.reset(); ++search_generation; }
+            scroll=0; update_search(); return true;
         }
         if (menu_open) {
             ui_tap_menu(x, y);
@@ -1829,6 +1863,14 @@ struct Files : ScreenView {
         }
         int idx = idx_at(y);
         if (idx < 0) return false;
+        if(recursive_search) {
+            if(idx >= (int)search_result.paths.size()) return true;
+            std::string found=search_result.paths[(size_t)idx], dir=parent_of(found);
+            search.reset(); ++search_generation;
+            if(load(dir)) { path=norm_dir(dir); hist.clear(); filter_field.clear(); filtering=false; recursive_search=false; scroll=0;
+                std::string name=base_of(found); for(size_t i=0;i<ents.size();++i) if(ents[i].name==name) { ensure_visible((int)i); break; } }
+            return true;
+        }
         if (selecting) {
             if (idx == 0) {
                 exit_select();
@@ -1846,7 +1888,10 @@ struct Files : ScreenView {
         if (e.dir) {
             enter(e.name);
         } else {
-            app.open_file(join_path(path, e.name));
+            std::string p = join_path(path, e.name);
+            const char *target = handler_name(mime_detect(p));
+            if (target) { app.pending_file = p; app.open(target); }
+            else app.toast("Нет приложения для этого типа");
         }
         return true;
     }
@@ -1896,10 +1941,10 @@ struct Files : ScreenView {
         }
         if (!down) return false;
         if (filtering) {
-            if (k == XK_Escape || k == XF86XK_Back) { filtering=false; filter_field.clear(); return true; }
-            if (k == XK_BackSpace) { filter_field.backspace(); scroll=0; return true; }
+            if (k == XK_Escape || k == XF86XK_Back) { search.reset(); ++search_generation; filtering=false; recursive_search=false; filter_field.clear(); return true; }
+            if (k == XK_BackSpace) { filter_field.backspace(); scroll=0; update_search(); return true; }
             unsigned cp=shifted_cp(k,keysym_cp(k),shift_held);
-            if(cp>=0x20 && cp!=0x7f) { filter_field.insert(cp); scroll=0; return true; }
+            if(cp>=0x20 && cp!=0x7f) { filter_field.insert(cp); scroll=0; update_search(); return true; }
             return true;
         }
 
@@ -1963,9 +2008,10 @@ struct Files : ScreenView {
     void tick(unsigned now) override {
         (void)now;
         if (job.active) run_job(SLICE_TICK);
+        if(search && !search_result.done) { search_result=search->tick(search_generation); app.invalidate(); }
     }
 
-    bool animated() const override { return job.active; }
+    bool animated() const override { return job.active || (search && !search_result.done); }
 };
 
 } // namespace

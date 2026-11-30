@@ -306,6 +306,37 @@ int tcp_open(const char *host, int port, unsigned timeout_us) {
 
 } // namespace
 
+bool mpd_valid_playlist_name(const std::string &name) {
+    if (name.empty() || name.size() > 64 || name == "." || name == "..") return false;
+    for (unsigned char c : name) if (c == '/' || c == '\\' || c < 32 || c == 127) return false;
+    return true;
+}
+
+std::vector<MpdStoredPlaylist> mpd_parse_playlists(const std::vector<std::string> &lines) {
+    std::vector<MpdStoredPlaylist> out;
+    for (const auto &line : lines) {
+        std::string k, v; split_kv(line, k, v);
+        if (k == "playlist" && mpd_valid_playlist_name(v)) out.push_back({v, -1});
+    }
+    return out;
+}
+
+int mpd_count_playlist_tracks(const std::vector<std::string> &lines) {
+    int n = 0; for (const auto &line : lines) { std::string k,v; split_kv(line,k,v); if (k == "file") ++n; }
+    return n;
+}
+
+std::vector<int> mpd_split_playlist_counts(const std::vector<std::string> &lines) {
+    std::vector<int> out;
+    std::vector<std::string> block;
+    for (const auto &line : lines) {
+        if (line == "list_OK") { out.push_back(mpd_count_playlist_tracks(block)); block.clear(); }
+        else block.push_back(line);
+    }
+    if (!block.empty()) out.push_back(mpd_count_playlist_tracks(block));
+    return out;
+}
+
 // ---------------------------------------------------------------- cover key
 
 std::string cover_key(const std::string &artist, const std::string &album,
@@ -326,21 +357,26 @@ std::string cover_key(const MpdSong &s) {
     return cover_key(artist, s.album, s.file);
 }
 
-void CoverImage::blit(uint16_t *dst, int dstw, int x, int y, int size) const {
-    if (!dst || !ok() || size <= 0 || dstw <= 0) return;
-    for (int row = 0; row < size; row++) {
-        int sy = (int)((long long)row * h / size);
+void CoverImage::blit(uint16_t *dst, int dstw, int dsth, int x, int y, int size) const {
+    if (!dst || !ok() || size <= 0 || dstw <= 0 || dsth <= 0) return;
+    // Clip to the destination surface: a list row scrolled past the bottom edge
+    // still draws its visible part, but never past the pixel buffer.
+    const int x0 = std::max(0, x), y0 = std::max(0, y);
+    const int x1 = std::min(dstw, x + size), y1 = std::min(dsth, y + size);
+    if (x1 <= x0 || y1 <= y0) return;
+    for (int dy = y0; dy < y1; dy++) {
+        int sy = (int)((long long)(dy - y) * h / size);
         if (sy >= h) sy = h - 1;
         const uint16_t *src = px.data() + (size_t)sy * (size_t)w;
-        uint16_t *d = dst + (size_t)(y + row) * (size_t)dstw + x;
-        if (w == size) {
+        uint16_t *d = dst + (size_t)dy * (size_t)dstw;
+        if (x == 0 && x1 - x0 == size && w == size) {
             std::memcpy(d, src, (size_t)size * sizeof(uint16_t));
             continue;
         }
-        for (int col = 0; col < size; col++) {
-            int sx = (int)((long long)col * w / size);
+        for (int dx = x0; dx < x1; dx++) {
+            int sx = (int)((long long)(dx - x) * w / size);
             if (sx >= w) sx = w - 1;
-            d[col] = src[sx];
+            d[dx] = src[sx];
         }
     }
 }
@@ -450,8 +486,14 @@ void MpdClient::retry_later(unsigned now) {
 }
 
 void MpdClient::io_failed(unsigned now) {
+    if (fav_busy_ || fav_refresh_sent_) favorites_error_ = "MPD недоступен";
+    fav_busy_ = false;
+    fav_refresh_sent_ = false;
+    fav_refresh_needed_ = true;
     close_socket();
     pending_.clear();
+    playlists_loading_ = false;   // screen retries after reconnect
+    search_loading_ = false;      // do not leave the list stuck on "ПОИСК…"
     retry_later(now);
 }
 
@@ -572,6 +614,8 @@ bool MpdClient::fetch_status(unsigned now) {
         else if (k == "bitrate") s.bitrate = to_int(v);
         else if (k == "audio") s.audio = v;
         else if (k == "error") s.error = v;
+        else if (k == "replay_gain_mode") { s.replay_gain_mode = v; replay_gain_mode_ = v; replay_gain_seen_ = true; }
+        else if (k == "updating_db") s.updating_db = to_int(v);
     }
     if (s.state.empty()) s.state = "stop";
 
@@ -632,6 +676,22 @@ bool MpdClient::run_pending(unsigned now) {
             io_failed(now);
             return false;
         }
+        if (r == 0 && (p.kind == KIND_PLAYLIST || p.kind == KIND_PLAYLISTS || p.kind == KIND_SIMPLE))
+            playlist_error_ = error_;
+        if (p.kind == KIND_SEARCH && p.query == search_query_) {
+            search_loading_ = false;
+            if (r == 0) search_error_ = error_;
+        }
+        if (p.kind == KIND_FAVORITE_CHANGE) {
+            if (r == 0) { favorites_error_ = error_; fav_busy_ = false; }
+            else { playlists_dirty_ = true; favorites_refresh(); }
+        } else if (p.kind == KIND_FAVORITES) {
+            fav_refresh_sent_ = false;
+            if (r == 1) { fav_songs_ = parse_songs(lines); favorites_error_.clear(); }
+            else if (error_.find("No such playlist") != std::string::npos) { fav_songs_.clear(); favorites_error_.clear(); }
+            else favorites_error_ = error_;
+            fav_busy_ = false;
+        }
         if (r == 1 && p.kind == KIND_QUEUE) {
             queue_ = parse_songs(lines);
             queue_loaded_ = true;
@@ -639,6 +699,20 @@ bool MpdClient::run_pending(unsigned now) {
             last_queue_version_ = status_.playlist;
         } else if (r == 1 && p.kind == KIND_PLAYLIST) {
             pl_songs_ = parse_songs(lines);
+        } else if (p.kind == KIND_PLAYLISTS) {
+            playlists_loading_ = false;
+            if (r == 1) {
+                stored_playlists_ = mpd_parse_playlists(lines);
+                playlists_dirty_ = false;
+                playlist_counts_tried_ = false;
+                playlist_error_.clear();
+            }
+        } else if (p.kind == KIND_SEARCH && p.query == search_query_ && r == 1) {
+            search_songs_ = parse_songs(lines);
+            if (search_songs_.size() > 200) search_songs_.resize(200);
+            search_error_.clear();
+        } else if (p.kind == KIND_SIMPLE && r == 1) {
+            playlist_error_.clear();
         }
     }
     return true;
@@ -651,6 +725,12 @@ void MpdClient::tick(unsigned now) {
         library_tick(now);
         state_tick(now);
         return;
+    }
+
+    if (connected_ && !playlist_counts_tried_ && !playlists_dirty_ &&
+        !playlists_loading_ && !stored_playlists_.empty()) {
+        playlist_counts_tried_ = true;
+        if (!fetch_playlist_counts()) { io_failed(now); return; }
     }
 
     if (fd_ < 0 && (int)(now - next_connect_) >= 0) {
@@ -670,6 +750,13 @@ void MpdClient::tick(unsigned now) {
     }
 
     if (fd_ >= 0) {
+        if (fav_refresh_needed_ && !fav_refresh_sent_ &&
+            (!fav_refresh_at_ || (unsigned)(now - fav_refresh_at_) >= 1000)) {
+            fav_refresh_needed_ = false;
+            fav_refresh_sent_ = true;
+            fav_refresh_at_ = now ? now : 1;
+            enqueue("listplaylistinfo \"Favorites\"", KIND_FAVORITES);
+        }
         if (run_pending(now)) {
             if (need_status_ || (unsigned)(now - last_status_) >= kStatusPollMs) {
                 if (!fetch_status(now)) {
@@ -678,6 +765,10 @@ void MpdClient::tick(unsigned now) {
                     io_failed(now);
                 } else {
                     last_status_ = now;
+                    if (fav_songid_ != status_.songid) {
+                        fav_songid_ = status_.songid;
+                        favorites_refresh();
+                    }
                 }
             }
         }
@@ -1275,8 +1366,40 @@ void MpdClient::library_tick(unsigned now) {
             return;
         }
         bool same = lib_check_ != 0 && lib_check_ == lib_cache_ver_;
-        if (!same) lib_need_list_ = true;
-        else if (lib_state_ == LIB_LOADING) lib_state_ = LIB_READY;
+        if (lib_need_update_) {
+            // MPD reports `updating_db` in status while it scans. Wait for that
+            // flag to clear (or a short grace period if the status poll has not
+            // seen the scan yet), then decide whether db_update changed.
+            if (!same) {
+                lib_need_update_ = false;
+                lib_need_list_ = true;
+            } else if (status_.updating_db > 0 ||
+                       (int)(now - lib_update_at_) < 3000) {
+                lib_need_stats_ = true;
+            } else if ((int)(now - lib_update_at_) > 300000) {
+                lib_need_update_ = false;
+                lib_error_ = "MPD долго сканирует музыку";
+                lib_state_ = albums_.empty() ? LIB_ERROR : LIB_READY;
+            } else {
+                // One more fresh db_update: the scan can finish between the
+                // stats read above and the status snapshot.
+                if (!fetch_stats(now)) {
+                    io_failed(now);
+                    return;
+                }
+                lib_need_update_ = false;
+                if (lib_check_ != 0 && lib_check_ != lib_cache_ver_) {
+                    lib_need_list_ = true;
+                } else {
+                    lib_error_ = "Новых файлов нет";
+                    lib_state_ = albums_.empty() ? LIB_ERROR : LIB_READY;
+                }
+            }
+        } else if (!same) {
+            lib_need_list_ = true;
+        } else if (lib_state_ == LIB_LOADING) {
+            lib_state_ = LIB_READY;
+        }
     }
     if (lib_need_list_) {
         lib_need_list_ = false;
@@ -1293,10 +1416,21 @@ void MpdClient::library_tick(unsigned now) {
 
 void MpdClient::library_rebuild() {
     lib_started_ = true;
-    lib_need_stats_ = false;
-    lib_need_list_ = true;
-    lib_state_ = LIB_LOADING;
     lib_error_.clear();
+    if (!connected_) {
+        lib_state_ = albums_.empty() ? LIB_ERROR : LIB_READY;
+        lib_error_ = "MPD недоступен";
+        return;
+    }
+    // "ОБНОВИТЬ" must rescan the files too, not just re-read the index: the
+    // user copies albums in over USB, and MPD only notices them after `update`.
+    enqueue("update");
+    lib_need_update_ = true;
+    lib_update_at_ = now_;
+    lib_need_stats_ = true;
+    lib_need_list_ = false;
+    lib_state_ = LIB_LOADING;
+    lib_watch_at_ = now_;
 }
 
 void MpdClient::library_check() { lib_need_stats_ = true; }
@@ -1504,6 +1638,94 @@ void MpdClient::play_all() {
     state_dirty_ = true;
 }
 
+void MpdClient::search_tracks(const std::string &q) {
+    search_query_ = q;
+    search_songs_.clear();
+    search_error_.clear();
+    search_loading_ = true;
+    if (demo_) {
+        std::string needle = lower_ascii(q);
+        for (const MpdSong &s : queue_) {
+            std::string hay = lower_ascii(s.title + " " + s.artist + " " + s.album + " " + s.file);
+            if (hay.find(needle) != std::string::npos) search_songs_.push_back(s);
+            if (search_songs_.size() == 200) break;
+        }
+        search_loading_ = false;
+        return;
+    }
+    if (!connected_) {
+        search_loading_ = false;
+        search_error_ = "MPD недоступен";
+        return;
+    }
+    // Drop queries queued but not sent yet; only the newest one matters.
+    pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
+                                  [](const Pending &p) { return p.kind == KIND_SEARCH; }),
+                   pending_.end());
+    pending_.push_back(Pending{"search any " + quote_arg(q), KIND_SEARCH, q});
+    need_status_ = true;
+}
+
+void MpdClient::clear_search() {
+    search_query_.clear();
+    search_songs_.clear();
+    search_error_.clear();
+    search_loading_ = false;
+}
+
+void MpdClient::play_uri(const std::string &uri) {
+    if (uri.empty()) return;
+    if (demo_) {
+        for (const MpdSong &s : queue_) if (s.file == uri) {
+            queue_.assign(1, s);
+            queue_[0].pos = 0;
+            status_.playlistlength = 1;
+            status_.playlist++;
+            status_.song = 0;
+            status_.songid = s.id;
+            song_ = queue_[0];
+            status_.duration = s.time;
+            status_.elapsed = 0;
+            status_.state = "play";
+            demo_t0_ = now_;
+            queue_loaded_ = true;
+            return;
+        }
+        return;
+    }
+    enqueue_list({"clear", "add " + quote_arg(uri), "play"});
+    queue_loaded_ = false;
+    queue_dirty_ = true;
+    status_.state = "play";
+    status_.elapsed = 0;
+    state_dirty_ = true;
+}
+
+void MpdClient::queue_add(const std::string &uri) {
+    if (uri.empty()) { error_ = "Пустой URI"; return; }
+    if (!connected_) { error_ = "MPD недоступен"; return; }
+    enqueue("add " + quote_arg(uri));
+}
+
+void MpdClient::queue_next(const std::string &uri) {
+    if (uri.empty()) { error_ = "Пустой URI"; return; }
+    if (!connected_) { error_ = "MPD недоступен"; return; }
+    if (status_.state == "stop" || status_.playlistlength == 0) {
+        enqueue("add " + quote_arg(uri));
+    } else {
+        int pos = status_.song >= 0 ? status_.song + 1 : 0;
+        enqueue("addid " + quote_arg(uri) + " " + std::to_string(pos));
+    }
+}
+
+void MpdClient::replay_gain(const std::string &mode) {
+    if (mode != "off" && mode != "track" && mode != "album") return;
+    if (!connected_) { error_ = "MPD недоступен"; return; }
+    replay_gain_mode_ = mode;
+    replay_gain_seen_ = false;
+    enqueue("replay_gain_mode " + mode);
+}
+
 // ---------------------------------------------------------------- resume
 
 void MpdClient::state_tick(unsigned now) {
@@ -1575,7 +1797,7 @@ void MpdClient::state_save() {
 // ---------------------------------------------------------------- commands
 
 void MpdClient::enqueue(const std::string &line, Kind kind) {
-    pending_.push_back(Pending{line, kind});
+    pending_.push_back(Pending{line, kind, std::string()});
     need_status_ = true;
 }
 
@@ -1588,7 +1810,7 @@ void MpdClient::enqueue_list(const std::vector<std::string> &cmds) {
         block += '\n';
     }
     block += "command_list_end";
-    pending_.push_back(Pending{block, KIND_SIMPLE});
+    pending_.push_back(Pending{block, KIND_SIMPLE, std::string()});
     need_status_ = true;
 }
 
@@ -1652,6 +1874,13 @@ void MpdClient::toggle() {
     else status_at_ = now_;
     state_dirty_ = true;
     if (!demo_) enqueue("play");
+}
+
+void MpdClient::stop() {
+    status_.state = "stop";
+    status_.elapsed = 0;
+    state_dirty_ = true;
+    if (!demo_) enqueue("stop");
 }
 
 void MpdClient::next() {
@@ -1729,22 +1958,93 @@ void MpdClient::clear() {
 }
 
 void MpdClient::load(const std::string &name) {
+    if (!mpd_valid_playlist_name(name)) { playlist_error_ = "Недопустимое имя"; return; }
     if (demo_) return;
+    enqueue("clear");                       // load appends in MPD; replace the queue
     enqueue("load " + quote_arg(name));
     queue_dirty_ = true;
 }
 
 void MpdClient::save(const std::string &name) {
+    if (!mpd_valid_playlist_name(name)) { playlist_error_ = "Недопустимое имя"; return; }
     if (demo_) return;
     enqueue("save " + quote_arg(name));
 }
 
 void MpdClient::list_playlist(const std::string &name) {
+    if (!mpd_valid_playlist_name(name)) { playlist_error_ = "Недопустимое имя"; return; }
     if (demo_) {
         pl_songs_ = queue_;
         return;
     }
     enqueue("listplaylistinfo " + quote_arg(name), KIND_PLAYLIST);
+}
+
+void MpdClient::favorites_refresh() {
+    if (!demo_) fav_refresh_needed_ = true;
+}
+
+bool MpdClient::favorite_current() const {
+    if (song_.file.empty()) return false;
+    for (const auto &s : fav_songs_) if (s.file == song_.file) return true;
+    return false;
+}
+
+void MpdClient::toggle_favorite() {
+    if (fav_busy_) return;
+    favorites_error_.clear();
+    if (!connected_) { favorites_error_ = "MPD недоступен"; return; }
+    if (song_.file.empty()) { favorites_error_ = "Нет текущего трека"; return; }
+    size_t pos = 0;
+    while (pos < fav_songs_.size() && fav_songs_[pos].file != song_.file) ++pos;
+    if (demo_) {
+        if (pos < fav_songs_.size()) fav_songs_.erase(fav_songs_.begin() + pos);
+        else fav_songs_.push_back(song_);
+        return;
+    }
+    fav_busy_ = true;
+    if (pos < fav_songs_.size())
+        enqueue("playlistdelete \"Favorites\" " + std::to_string(pos), KIND_FAVORITE_CHANGE);
+    else
+        enqueue("playlistadd \"Favorites\" " + quote_arg(song_.file), KIND_FAVORITE_CHANGE);
+}
+
+void MpdClient::list_playlists() {
+    if (demo_) { playlists_loading_ = false; playlists_dirty_ = false; return; }
+    if (!connected_) { playlist_error_ = "MPD недоступен"; return; }
+    playlists_loading_ = true;
+    enqueue("listplaylists", KIND_PLAYLISTS);
+}
+
+// `listplaylists` carries no track counts; one command list fills them in.
+bool MpdClient::fetch_playlist_counts() {
+    std::vector<std::string> names;
+    for (const auto &p : stored_playlists_)
+        if (p.tracks < 0) names.push_back(p.name);
+    if (names.empty() || !connected_ || demo_) return true;
+    if (names.size() > 64) names.resize(64);
+    if (!send_line("command_list_ok_begin")) return false;
+    for (const auto &n : names)
+        if (!send_line("listplaylistinfo " + quote_arg(n))) return false;
+    if (!send_line("command_list_end")) return false;
+    std::vector<std::string> lines;
+    int r = read_response(lines);
+    if (r < 0) return false;
+    if (r == 0) { playlist_error_ = error_; return true; }
+    std::vector<int> counts = mpd_split_playlist_counts(lines);
+    for (size_t i = 0; i < names.size() && i < counts.size(); ++i)
+        for (auto &p : stored_playlists_)
+            if (p.name == names[i]) { p.tracks = counts[i]; break; }
+    return true;
+}
+void MpdClient::playlists_refresh() {
+    playlists_dirty_ = true;
+    playlist_counts_tried_ = false;
+    playlist_error_.clear();     // a new visit must not show a stale ACK
+}
+void MpdClient::remove_playlist(const std::string &name) {
+    if (!mpd_valid_playlist_name(name)) { playlist_error_ = "Недопустимое имя"; return; }
+    enqueue("rm " + quote_arg(name)); playlists_dirty_ = true;
 }
 
 // ---------------------------------------------------------------- demo
@@ -1849,6 +2149,7 @@ void MpdClient::demo_fill() {
     status_.error.clear();
 
     song_ = queue_.empty() ? MpdSong() : queue_[0];
+    if (env_on("GS_DEMO_FAV") && !song_.file.empty()) fav_songs_.push_back(song_);
     last_queue_version_ = 1;
     demo_t0_ = mono_ms();
 

@@ -176,7 +176,7 @@ struct Info : ScreenView {
         const std::string key = has ? cover_key(s) : std::string();
         const CoverImage *art = key.empty() ? nullptr : m.cover(key, 96);
         if (art && art->ok())
-            art->blit(g.cv.px.data(), g.cv.w, 24, 104, 100);
+            art->blit(g.cv.px.data(), g.cv.w, g.cv.h, 24, 104, 100);
         else
             icon(g, "music", 48, 128, 52, theme.note);
 
@@ -315,7 +315,7 @@ struct Info : ScreenView {
             if (v > 100) v = 100;
             m.setvol(v);
             char buf[24];
-            std::snprintf(buf, sizeof(buf), "VOL %d%%", v);
+            std::snprintf(buf, sizeof(buf), "Громкость %d%%", v);
             app.toast(buf, 1500);
             return true;
         }

@@ -139,7 +139,7 @@ std::string power_text() {
 bool dir_ok(const char *p) { return access(p, R_OK) == 0; }
 
 struct SetLab : ScreenView {
-    std::string fb = "fb0 · 480×800 · pan 10 Гц";
+    std::string fb = "fb0 · 480×800 · fbdmg 60 Гц";
     std::string mpd = "MPD · TCP 6600";
     std::string power = "USB · без АКБ";
     std::string net = "wlan0 · нет";
@@ -160,9 +160,9 @@ struct SetLab : ScreenView {
                 if (c == ',') dim += "×";
                 else dim += c;
             }
-            fb = "fb0 · " + dim + " · pan 10 Гц";
+            fb = "fb0 · " + dim + " · fbdmg 60 Гц";
         } else {
-            fb = "fb0 · нет · pan 10 Гц";
+            fb = "fb0 · нет · fbdmg 60 Гц";
         }
 
         mpd = port_open(6600) ? "MPD · TCP 6600 · отвечает"
@@ -211,7 +211,7 @@ struct SetLab : ScreenView {
 
     bool tap(int x, int y) override {
         if (y < 96 || y >= 760) return false;
-        if (hit(x, y, 0, row0 + 5 * 56, 480, 56)) {
+        if (hit(x, y, 0, row0 + 4 * 56, 480, 56)) {
             app.open_path = "/var/log";
             app.open("files");
             return true;

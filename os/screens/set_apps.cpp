@@ -162,7 +162,9 @@ struct SetApps : ScreenView {
 
     void draw(Gfx &g) override {
         ui_bg(g);
-        std::string sub = std::to_string((long long)total) + " " + plural_apps(total);
+        // Read-only by design: launch and pin live on the home launcher.
+        std::string sub = std::to_string((long long)total) + " " + plural_apps(total) +
+                          " · запуск с Главного";
         ui_header(g, "Каталог приложений", sub.c_str(), true);
         int y = 96;
         ui_section(g, y, "ВСЕ");
@@ -201,11 +203,11 @@ struct SetApps : ScreenView {
         y += 44;
 
         if (y + 24 <= 770)
-            g.text(24, y + 6, "только просмотр · запуск и закрепление не реализованы",
+            g.text(24, y + 6, "список установленных · запуск — Главный экран → Приложения",
                    11, theme.dim);
 
-        g.text(24, 781, "ПРИЛОЖЕНИЯ · .DESKTOP", 11, theme.dim);
-        g.text(456, 781, "только просмотр", 11, theme.dim, TF_RIGHT);
+        g.text(24, 781, "КАТАЛОГ · .DESKTOP", 11, theme.dim);
+        g.text(456, 781, "только чтение", 11, theme.dim, TF_RIGHT);
     }
 
     bool tap(int x, int y) override {

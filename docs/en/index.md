@@ -2,11 +2,11 @@
 
 # Documentation — technical plans
 
-Snapshot, 26 Nov 2026: the shell runs on the test P705. Implemented features
-include two task slots, a notification shade, PIN lock, a TXT/FB2/FB2.zip/EPUB
-2/3 reader, PNG/JPEG viewer, and clock/timer. Some new screens have only been
-host-tested; individual pages state the verification status and limitations.
-This is not a release image.
+Snapshot, 30 Nov 2026: **release 0.1.0** is built and tested on the P705
+(`u0`). Install and rollback: [release.md](release.md) and
+[rollback.md](rollback.md). The other pages are engineering plans and studies;
+some screens are host-tested only, and each page states its verification
+status and limitations.
 
 Russian originals of the plans and studies for the graphite shell project (LG P700). The texts were written for internal use, in working order: these are engineering notes with numbers and decisions, not polished documentation.
 
@@ -16,6 +16,8 @@ English versions live in `docs/en/`; key status information is kept in sync.
 
 | file | subject |
 |---|---|
+| [release.md](release.md) | release 0.1.0: recovery ZIP install, first boot, limitations |
+| [rollback.md](rollback.md) | rollback: raw p9/p20 backup and a restore ZIP with SHA-256 checks |
 | [architecture.md](architecture.md) | shell architecture: X session, windows, screens, keyboard, external applications |
 | [install.md](install.md) | installing postmarketOS: kernel, boot image, p9/p20, first boot, recovery |
 | [design-system.md](design-system.md) | tokens, 480×800 grid, components, states |

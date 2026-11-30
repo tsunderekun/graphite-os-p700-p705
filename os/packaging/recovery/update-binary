@@ -1,0 +1,128 @@
+#!/sbin/sh
+set -u
+
+BOOTDEV=/dev/block/mmcblk0p9
+ROOTDEV=/dev/block/mmcblk0p20
+BOOTMAX=8388608
+TMP=/tmp/graphite-recovery
+
+is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+if [ "$#" -eq 3 ]; then
+    UI_FD=$2; ZIP=$3
+elif [ "$#" -eq 2 ]; then
+    if is_uint "$1" && [ -f "$2" ]; then UI_FD=$1; ZIP=$2
+    elif is_uint "$2" && [ -f "$1" ]; then UI_FD=$2; ZIP=$1
+    else UI_FD=; ZIP=; fi
+else UI_FD=; ZIP=; fi
+
+ui_print() {
+    if [ -n "${UI_FD:-}" ] && [ -w "/proc/self/fd/$UI_FD" ]; then
+        printf 'ui_print %s\n' "$*" > "/proc/self/fd/$UI_FD"
+    fi
+}
+abort() {
+    ui_print "ERROR: $*"
+    exit 1
+}
+
+[ -n "${UI_FD:-}" ] && [ -n "${ZIP:-}" ] || abort 'Invalid updater arguments.'
+[ -r "$ZIP" ] || abort 'ZIP is not readable.'
+command -v unzip >/dev/null 2>&1 || abort 'unzip is required.'
+command -v gzip >/dev/null 2>&1 || abort 'gzip is required.'
+command -v sha256sum >/dev/null 2>&1 || abort 'sha256sum missing; refusing install.'
+command -v awk >/dev/null 2>&1 || abort 'awk missing; refusing install.'
+command -v mkfifo >/dev/null 2>&1 || abort 'mkfifo missing; refusing install.'
+for entry in boot.img rootfs.img.gz manifest.txt; do
+    unzip -l "$ZIP" 2>/dev/null | grep -q "[[:space:]]$entry\$" || abort "Missing ZIP entry: $entry"
+done
+
+if ! grep -q 'androidboot.hardware=u0' /proc/cmdline 2>/dev/null; then
+    sectors=$(cat /sys/class/block/mmcblk0p20/size 2>/dev/null || true)
+    if [ "${sectors:-}" = 5808128 ]; then
+        ui_print 'WARNING: model NOT confirmed; p20 size fallback matches P700/P705 only.'
+    else
+        abort 'Unsupported model; nothing written.'
+    fi
+fi
+[ -b "$BOOTDEV" ] && [ -b "$ROOTDEV" ] || abort 'p9/p20 block devices unavailable.'
+
+mkdir -p "$TMP" || abort 'Cannot create temp dir.'
+unzip -p "$ZIP" manifest.txt > "$TMP/manifest.txt" || abort 'Cannot read manifest.'
+for entry in boot.img rootfs.img.gz; do
+    expected=$(awk -v n="$entry" '$1=="sha256" && $2==n {print $3}' "$TMP/manifest.txt")
+    [ -n "$expected" ] || abort "Manifest has no checksum for $entry."
+    actual=$(unzip -p "$ZIP" "$entry" | sha256sum | awk '{print $1}') || abort "Cannot checksum $entry."
+    [ "$actual" = "$expected" ] || abort "Checksum mismatch: $entry."
+done
+ROOT_EXPECT=$(awk '$1=="sha256" && $2=="rootfs.img" {print $3}' "$TMP/manifest.txt")
+[ -n "${ROOT_EXPECT:-}" ] || abort 'No raw rootfs checksum in manifest.'
+
+unzip -p "$ZIP" boot.img > "$TMP/boot.img" || abort 'Cannot extract boot.img.'
+boot_size=$(wc -c < "$TMP/boot.img" | tr -d ' ')
+[ "$boot_size" -le "$BOOTMAX" ] || abort 'boot.img exceeds 8 MiB.'
+[ "$(dd if="$TMP/boot.img" bs=1 count=8 2>/dev/null)" = ANDROID! ] || abort 'Invalid Android boot image magic.'
+
+root_size=$(awk -F= '$1=="rootfs_size" {print $2}' "$TMP/manifest.txt")
+is_uint "${root_size:-}" || abort 'Cannot determine rootfs size.'
+[ "$root_size" != "0" ] || abort 'Rootfs image is empty.'
+sectors=$(cat /sys/class/block/mmcblk0p20/size 2>/dev/null || true)
+is_uint "${sectors:-}" || abort 'Cannot determine p20 size.'
+ui_print "rootfs=$root_size p20_sectors=$sectors"
+awk -v bytes="$root_size" -v sectors="$sectors" 'BEGIN {exit !(bytes+0 > 0 && sectors+0 > 0 && int((bytes+511)/512) <= sectors+0)}' || abort 'rootfs image is larger than p20.'
+# Readback hashes whole 4 KiB blocks; a non-aligned image would include padding.
+awk -v bytes="$root_size" 'BEGIN {exit (bytes+0) % 4096 == 0 ? 0 : 1}' || abort 'rootfs size is not 4 KiB aligned; refusing install.'
+# The compressed payload hash was checked against the manifest above. `gzip -t`
+# additionally proves the stream is intact, so the decompressed bytes are
+# deterministic; a second full decompression just to hash them would double the
+# recovery window on a slow SD.
+ui_print 'Validating compressed rootfs...'
+FIFO=$TMP/payload.fifo
+rm -f "$FIFO"
+mkfifo "$FIFO" || abort 'Cannot create payload FIFO; refusing install.'
+unzip -p "$ZIP" rootfs.img.gz > "$FIFO" & producer=$!
+gzip -t < "$FIFO"; test_status=$?
+wait "$producer"; producer_status=$?
+rm -f "$FIFO"
+[ "$test_status" -eq 0 ] && [ "$producer_status" -eq 0 ] || abort 'Compressed rootfs is invalid; nothing written.'
+if grep -q "^[^ ]* $ROOTDEV " /proc/mounts 2>/dev/null; then
+    mp=$(awk -v d="$ROOTDEV" '$1==d {print $2; exit}' /proc/mounts)
+    [ "$mp" != "/" ] || abort 'p20 is root; refusing write.'
+    ui_print "Unmounting p20 from $mp"
+    umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || abort "Cannot unmount $mp."
+    if grep -q "^[^ ]* $ROOTDEV " /proc/mounts 2>/dev/null; then
+        abort 'p20 is still mounted; refusing to write.'
+    fi
+fi
+
+ui_print 'Preflight checks passed.'
+BACKUP=/tmp/boot-backup.img
+if [ -d /external_sd ]; then BACKUP=/external_sd/graphite-boot-backup.img
+elif [ -d /sdcard ]; then BACKUP=/sdcard/graphite-boot-backup.img; fi
+ui_print "Saving current boot to $BACKUP"
+dd if="$BOOTDEV" of="$BACKUP" bs=4096 || abort 'Boot backup failed.'
+[ -s "$BACKUP" ] || abort 'Boot backup is empty.'
+ui_print 'Writing boot partition.'
+dd if="$TMP/boot.img" of="$BOOTDEV" bs=4096 || abort 'Boot write failed.'
+sync || abort 'Sync after boot write failed.'
+
+ui_print 'Writing rootfs partition; do not interrupt power.'
+mkfifo "$FIFO" || abort 'Cannot create write FIFO.'
+unzip -p "$ZIP" rootfs.img.gz > "$FIFO" & producer=$!
+gzip -dc < "$FIFO" > "$ROOTDEV"; decode_status=$?
+wait "$producer"; producer_status=$?
+rm -f "$FIFO"
+[ "$decode_status" -eq 0 ] && [ "$producer_status" -eq 0 ] || abort 'Rootfs write stream failed.'
+sync || abort 'Final sync failed.'
+
+ui_print 'Checking boot readback.'
+boot_blocks=$(awk -v n="$boot_size" 'BEGIN {printf "%.0f", int((n+4095)/4096)}')
+dd if="$BOOTDEV" bs=4096 count="$boot_blocks" 2>/dev/null > "$TMP/boot.readback" || abort 'Boot readback failed.'
+cmp -s "$TMP/boot.img" "$TMP/boot.readback" || abort 'Boot readback mismatch.'
+ui_print 'Checking rootfs readback.'
+root_blocks=$(awk -v n="$root_size" 'BEGIN {printf "%.0f", int((n+4095)/4096)}')
+read_hash=$(dd if="$ROOTDEV" bs=4096 count="$root_blocks" 2>/dev/null | sha256sum | awk '{print $1}') || abort 'Rootfs readback failed.'
+[ "$read_hash" = "$ROOT_EXPECT" ] || abort 'Rootfs readback mismatch.'
+
+ui_print "Install complete. Boot backup: $BACKUP"
+ui_print 'Check before rebooting manually.'
+exit 0

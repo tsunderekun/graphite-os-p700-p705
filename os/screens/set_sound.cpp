@@ -42,7 +42,8 @@ std::string db_text(int db) {
 }
 
 int h2w_state() {
-    std::string s = rd("/sys/class/switch/h2w/state");
+    const char *env = std::getenv("GRAPHITE_H2W_PATH");
+    std::string s = rd(env && *env ? env : "/sys/class/switch/h2w/state");
     if (s.empty()) s = rd("/sys/devices/virtual/switch/h2w/state");
     if (s.empty()) return -1;
     return std::atoi(s.c_str());
@@ -51,13 +52,20 @@ int h2w_state() {
 std::string route_text() {
     int s = h2w_state();
     if (s < 0) return "не определён";
-    return s == 0 ? "динамик · lgjack" : "наушники (с микрофоном) · lgjack";
+    if (s == 0) return "динамик · lgjack";
+    // The LGE switch reports SW_HEADPHONE_INSERT (2) for a 3-pin plug and
+    // SW_MICROPHONE_INSERT (4) for a 4-pin headset; some kernels OR them.
+    if (s & 4) return "гарнитура (с микрофоном) · lgjack";
+    if (s & 2) return "наушники (без микрофона) · lgjack";
+    return "наушники · lgjack";
 }
 
 std::string route_short() {
     int s = h2w_state();
     if (s < 0) return "НЕТ ДАННЫХ";
-    return s == 0 ? "ДИНАМИК" : "НАУШНИКИ";
+    if (s == 0) return "ДИНАМИК";
+    if (s & 4) return "ГАРНИТУРА";
+    return "НАУШНИКИ";
 }
 
 std::string base_name(const std::string &path) {
@@ -200,9 +208,20 @@ struct Sound : ScreenView {
                   sval.c_str());
         g.text(24, 228, "0…30 шагов · −40…0 дБ · команда MPD setvol", 11, theme.dim);
 
-        section(g, 252, "MPD");
+        section(g, 252, "REPLAYGAIN");
+        const char *rg[3] = {"ВЫКЛ", "ТРЕК", "АЛЬБОМ"};
+        const std::string mode = m.replay_gain_mode();
+        for (int i = 0; i < 3; ++i) {
+            int x = 24 + i * 144;
+            bool selected = mode == (i == 0 ? "off" : i == 1 ? "track" : "album");
+            g.rect(x, 280, 136, 44, selected ? theme.sel : theme.surf);
+            g.frame(x, 280, 136, 44, selected ? theme.accent : theme.line2);
+            g.text(x + 68, 297, rg[i], 12, selected ? theme.accent : theme.fg, TF_CENTER);
+        }
+
+        section(g, 336, "MPD");
         std::string stxt = !conn ? "не подключён" : state_text(st);
-        mrow(g, 280, "Состояние", conn ? "TCP 6600 · связь есть" : "TCP 6600 · нет связи",
+        mrow(g, 364, "Состояние", conn ? "TCP 6600 · связь есть" : "TCP 6600 · нет связи",
              stxt, true);
 
         std::string title = "Трек";
@@ -214,21 +233,20 @@ struct Sound : ScreenView {
             artist = s.artist.empty() ? "—" : s.artist;
             tval = time_text(s.time);
         }
-        mrow(g, 336, title, artist, tval, false);
+        mrow(g, 420, title, artist, tval, false);
 
         std::string fmt = conn ? audio_text(st.audio) : "нет данных от MPD";
         std::string br = (conn && st.bitrate > 0) ? std::to_string(st.bitrate) + " кбит/с" : "—";
-        mrow(g, 392, "Формат", fmt, br, false);
+        mrow(g, 476, "Формат", fmt, br, false);
 
         std::string vol = (conn && st.volume >= 0) ? std::to_string(st.volume) + " %" : "—";
-        mrow(g, 448, "Выход", route_text(), vol, false);
+        mrow(g, 532, "Выход", route_text(), vol, false);
 
         std::string q = conn ? std::to_string(st.playlistlength) : "—";
-        mrow(g, 504, "Очередь", "плейлист MPD", q, false);
+        mrow(g, 588, "Очередь", "плейлист MPD", q, false);
 
-        section(g, 566, "НЕДОСТУПНО");
-        kv(g, 594, "НЕ БЕСПОКОИТЬ", "нет системы уведомлений", true, true);
-        kv(g, 638, "МЕЛОДИЯ ЗВОНКА", "нет телефонии", true, false);
+        section(g, 644, "НЕДОСТУПНО");
+        kv(g, 672, "НЕ БЕСПОКОИТЬ", "нет системы уведомлений", true, true);
 
         g.text(24, 696,
                "Звук в системе один — MPD; системного микшера нет", 11, theme.dim);
@@ -243,6 +261,10 @@ struct Sound : ScreenView {
     bool tap(int x, int y) override {
         if (hit(x, y, 0, 32, 64, 64)) { app.back(); return true; }
         if (hit(x, y, 0, 176, 480, 44)) { set_vol(x); return true; }
+        y += scroll_y;
+        if (hit(x, y, 24, 280, 136, 44)) { mpd_client().replay_gain("off"); app.toast("ReplayGain: выкл"); return true; }
+        if (hit(x, y, 168, 280, 136, 44)) { mpd_client().replay_gain("track"); app.toast("ReplayGain: трек"); return true; }
+        if (hit(x, y, 312, 280, 144, 44)) { mpd_client().replay_gain("album"); app.toast("ReplayGain: альбом"); return true; }
         return false;
     }
 

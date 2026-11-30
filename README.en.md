@@ -4,12 +4,32 @@
 
 Graphite shell is a full-screen Xlib interface for the LG Optimus L7 running Linux. The idea is to give an old phone a small, practical job: play music, browse files and notes, and see how much interface fits into a 480×800 display and 512 MB of RAM.
 
-This is not a claim to have built a complete operating system, nor a way to turn the phone into a modern smartphone. The shell runs on the device, but it is still a prototype: some system features are unfinished, and a full release-level test cycle remains to be done.
+Version **0.1.0** is the first public release: built and tested on the P705
+(`u0`), installed from a recovery ZIP. [Install](docs/en/release.md) ·
+[Rollback](docs/en/rollback.md) · [Releases](../../releases).
 
-## A few screens
+## Screenshots
 
-![Home screen](docs/assets/w-home2.png)
-*Home: tiles and shortcuts.*
+| | | |
+|---|---|---|
+| ![Home](docs/assets/r-home.png) | ![Shade](docs/assets/r-shade.png) | ![Apps](docs/assets/r-apps.png) |
+| ![Settings](docs/assets/r-settings.png) | ![Sound](docs/assets/r-sound.png) | ![Files](docs/assets/r-files.png) |
+| ![Notes](docs/assets/r-notes.png) | ![Player](docs/assets/r-player.png) | ![Terminal](docs/assets/r-terminal.png) |
+| ![Lock](docs/assets/r-lock.png) | ![Power](docs/assets/r-power.png) | ![Keyboard](docs/assets/r-keyboard.png) |
+
+## What is in 0.1.0
+
+- Install and rollback from a single ZIP; the installer checks model, sizes
+  and SHA-256 and reads p9/p20 back.
+- Wi-Fi from the UI (WPA2, DHCP) with a reconnect supervisor.
+- The lock screen owns Menu/Home/shade, unlocks by swipe or PIN, and volume
+  still works while locked.
+- 3-pole and 4-pole jacks are distinguished (headphones vs headset).
+- The SSH switch is written to the runlevel and survives a reboot.
+- The clock is restored from `/etc/last-time`, then chrony (the P705 has no
+  working RTC).
+
+## Older screens
 
 ![Music library](docs/assets/w-library.png)
 *The library for the MPD player.*
@@ -39,9 +59,16 @@ Telephony (SIM and calls), camera, video, GPU acceleration, Bluetooth and GPS ar
 
 ## Installation
 
-The postmarketOS port is archived and based on a downstream 3.4 kernel. Installation is experimental: an unlocked bootloader, V20 baseband and a ZIP-capable recovery are required (the verified unit runs ClockworkMod 6.0.3.2). It can erase data or leave the phone unable to boot. Read the [full guide](docs/en/install.md) or the [Russian guide](docs/ru/install.md) first, and have a recovery path ready.
+The release installs from a recovery ZIP: copy `graphite-p705-0.1.0.zip` to
+the microSD, CWM → install zip, reboot. The installer saves the current boot,
+checks sizes and SHA-256 and reads both partitions back. On first boot set up
+Wi-Fi, then open Access, change the temporary password and enable Dropbear.
 
-The recovery workflow has been tested on the test unit, including a nandroid rollback; this is not a public recovery release or a guarantee for other device revisions.
+Details: [EN](docs/en/release.md) · [RU](docs/ru/release.md).
+Rollback: [EN](docs/en/rollback.md) · [RU](docs/ru/rollback.md).
+
+Building the image from scratch with pmbootstrap is described in
+[install.md](docs/en/install.md); it is not needed to install the release.
 
 ## Build and run
 

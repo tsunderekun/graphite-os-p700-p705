@@ -1,6 +1,5 @@
 // settings root (S0) — state first, no toggles, eleven rows in three groups.
 #include "graphite.h"
-#include "pins.h"
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -259,14 +258,19 @@ std::string keys_text() {
     return "—";
 }
 
-std::string launch_text() {
-    return cfg.get("boot", "shell") == "player" ? "Плеер" : "Оболочка";
+// The real boot selector is /etc/lgtest-mode; the settings key "boot" was
+// never written by anyone, so read the file itself.
+std::string boot_mode() {
+    std::string m = rd("/etc/lgtest-mode");
+    if (m.empty()) return "shell";
+    if (m.size() > 16) m.resize(16);
+    return m;
 }
 
-std::string launch_sub() {
-    return cfg.get("boot", "shell") == "player" ? "текущий режим · player"
-                                                : "текущий режим · shell";
-}
+// shell / desktop / player exactly as in the file: no invented Russian name.
+std::string launch_text() { return boot_mode(); }
+
+std::string launch_sub() { return "режим · /etc/lgtest-mode"; }
 
 std::string access_sub() { return "Dropbear · PIN блокировки"; }
 
@@ -276,7 +280,10 @@ std::string route_text() {
     std::string s = rd("/sys/class/switch/h2w/state");
     if (s.empty()) s = rd("/sys/devices/virtual/switch/h2w/state");
     if (s.empty()) return "выход · —";
-    return std::atoi(s.c_str()) == 0 ? "динамик · MPD" : "наушники · MPD";
+    int v = std::atoi(s.c_str());
+    if (v == 0) return "динамик · MPD";
+    if (v & 4) return "гарнитура · MPD";
+    return "наушники · MPD";
 }
 
 void section(Gfx &g, int y, const char *label) {
@@ -300,7 +307,6 @@ struct Root : ScreenView {
     std::string stor_sub = "SD не найдена";
     std::string stor_val = "—";
     std::string bright_text = "—";
-    int pins_n = 0;
     int apps_n = -1;
 
     Root() { refresh(); }
@@ -310,7 +316,6 @@ struct Root : ScreenView {
     void refresh() {
         pwr = read_power();
         net = read_net();
-        pins_n = (int)gpins::list().size();
         apps_n = count_desktop();
         bright_text = brightness_text();
 
@@ -360,12 +365,13 @@ struct Root : ScreenView {
             pwr_val = pwr.ma;
         }
 
-        const std::string apps_sub = std::to_string(pins_n) + " на Пуске";
+        // set-apps is read-only: the row must not promise a launcher.
+        const std::string apps_sub = "установленные · только список";
         const std::string apps_val = apps_n >= 0 ? std::to_string(apps_n) : "—";
 
         g.text(24, 38, "Настройки", 28, theme.fg, TF_LIGHT);
         g.text(24, 70, std::string("УСТРОЙСТВО · ") + theme.code +
-               " · LG P700", 11, theme.dim);
+               " · LG P705", 11, theme.dim);
 
         int y = 96;
         section(g, y, "СОСТОЯНИЕ");
@@ -384,11 +390,11 @@ struct Root : ScreenView {
 
         section(g, y, "СИСТЕМА");
         y += 28;
-        row(g, y, "grid", "Приложения", apps_sub, apps_val, true, true); y += 56;
+        row(g, y, "grid", "Каталог", apps_sub, apps_val, true, true); y += 56;
         row(g, y, "power", "Запуск", launch_sub(), launch_text(), true, false); y += 56;
         row(g, y, "lock", "Доступ", access_sub(), access_val(), true, false); y += 56;
         row(g, y, "lab", "Лаборатория", "read-only · логи", "", true, false); y += 56;
-        row(g, y, "info", "О телефоне", "pmOS edge · ядро #23", "P700", true, false);
+        row(g, y, "info", "О телефоне", "pmOS edge · ядро #23", "P705", true, false);
     }
 
     bool tap(int x, int y) override {

@@ -1,0 +1,47 @@
+--- a/hybris/egl/platforms/x11/eglplatform_x11.cpp
++++ b/hybris/egl/platforms/x11/eglplatform_x11.cpp
+@@ -196,7 +196,9 @@
+         XVisualInfo *visinfo = NULL;
+         int visinfos_count = 0;
+ 
+-        visinfo_template.depth = 32;
++        /* Use the screen depth (16 on the P705 fbdev root), not a hardcoded 32. */
++        visinfo_template.depth = DefaultDepth(xdpy->xl_display,
++                                              DefaultScreen(xdpy->xl_display));
+         visinfo = XGetVisualInfo (xdpy->xl_display,
+                             VisualDepthMask,
+                             &visinfo_template,
+--- a/hybris/egl/platforms/x11/x11_window.cpp
++++ b/hybris/egl/platforms/x11/x11_window.cpp
+@@ -91,6 +91,8 @@
+     m_width = window_attributes.width;
+     m_height = window_attributes.height;
+     m_depth = window_attributes.depth;
++    m_format = (m_depth == 16) ? HAL_PIXEL_FORMAT_RGB_565
++                               : HAL_PIXEL_FORMAT_RGBA_8888;
+ 
+     const char *env = getenv("HYBRIS_X11_FORCE_WIDTH");
+     if (env != NULL)
+@@ -615,8 +617,8 @@
+         {
+             m_image = XShmCreateImage(m_display,
+                         CopyFromParent,
+-                        32,
+-                        ZPixmap, 0, &m_shminfo, wnb->stride, wnb->height);
++                        m_depth,
++                        ZPixmap, 0, &m_shminfo, wnb->width, wnb->height);
+ 
+             m_shminfo.shmid = shmget(IPC_PRIVATE,
+                 m_image->bytes_per_line * m_image->height,
+@@ -633,8 +635,9 @@
+         {
+             m_image = XCreateImage(m_display,
+                                 CopyFromParent,
+-                                32,
+-                                ZPixmap, 0, (char *)vaddr, wnb->stride, wnb->height, 32, 0);
++                                m_depth,
++                                ZPixmap, 0, (char *)vaddr, wnb->width, wnb->height,
++                                m_depth == 16 ? 16 : 32, 0);
+         }
+     }
+ 

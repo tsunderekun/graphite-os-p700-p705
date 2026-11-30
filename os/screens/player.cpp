@@ -77,12 +77,45 @@ int pivot_hit(const TabZone *zones, int x, int y) {
     return 0;
 }
 
+static unsigned g_sleep_deadline = 0;   // shell-lifetime sleep timer
+static int g_sleep_songid = -1;
+static int g_sleep_volume = -1;
+static unsigned g_sleep_fade_at = 0;
+static bool g_sleep_fading = false;
+static bool g_sleep_end_track = false;
+static double g_sleep_last_elapsed = -1.0;
+static int g_sleep_last_songid = -1;
+static bool g_sleep_wrapped = false;
+
 struct Player : ScreenView {
     unsigned now_ = 0;
     unsigned vol_until_ = 0;
     std::string vol_text_;
     int swipe_ = 0;
     TabZone tabs_[3];
+    bool menu_open_ = false;
+    bool favorite_waiting_ = false, favorite_was_ = false;
+
+    void on_show() override { mpd_client().favorites_refresh(); }
+
+    void draw_heart(Gfx &g, bool filled) {
+        const uint16_t c = filled ? theme.accent : theme.dim;
+        // 18 px heart centered at (336, 578): two round lobes and a tapered tip.
+        g.cv.disc(331, 573, 6, c);
+        g.cv.disc(341, 573, 6, c);
+        for (int y = 574; y <= 585; ++y) {
+            int half = y <= 578 ? 8 : 8 - (y - 578) * 2;
+            if (half > 0) g.rect(336 - half, y, half * 2 + 1, 1, c);
+        }
+        if (!filled) {
+            g.cv.disc(331, 573, 4, theme.bg);
+            g.cv.disc(341, 573, 4, theme.bg);
+            for (int y = 574; y <= 582; ++y) {
+                int half = y <= 578 ? 5 : 5 - (y - 578);
+                if (half > 0) g.rect(336 - half, y, half * 2 + 1, 1, theme.bg);
+            }
+        }
+    }
 
     const char *id() const override { return "player"; }
     bool animated() const override { return true; }
@@ -94,6 +127,11 @@ struct Player : ScreenView {
         if (m.connected() && m.has_song())
             m.want_cover(cover_key(m.song()), m.song().file, true);
         m.tick(now);
+        if (favorite_waiting_ && !m.favorites_busy()) {
+            favorite_waiting_ = false;
+            if (!m.favorites_error().empty()) app.toast(m.favorites_error().c_str());
+            else app.toast(favorite_was_ ? "Убрано из избранного" : "В избранном");
+        }
     }
 
     void draw(Gfx &g) override {
@@ -111,7 +149,7 @@ struct Player : ScreenView {
         std::string key = has ? cover_key(s) : std::string();
         const CoverImage *art = key.empty() ? nullptr : m.cover(key, as);
         if (art && art->ok()) {
-            art->blit(g.cv.px.data(), g.cv.w, ax, ay, as);
+            art->blit(g.cv.px.data(), g.cv.w, g.cv.h, ax, ay, as);
         } else if (!live) {
             icon(g, "music", 180, 170, 120, theme.note);
             g.text(240, 328, "MPD недоступен", 18, theme.dim, TF_CENTER);
@@ -143,6 +181,7 @@ struct Player : ScreenView {
              (has && m.status().random) ? theme.accent : edge_off);
         bool rep_on = has && (m.status().repeat || m.status().single);
         icon(g, "repeat", 400, 566, 24, rep_on ? theme.accent : edge_off);
+        draw_heart(g, m.favorite_current());
         if (has && m.status().single) {
             char one[2] = {'1', 0};
             g.text(420, 580, one, 11, theme.accent);
@@ -195,6 +234,35 @@ struct Player : ScreenView {
             g.rect(176, 596, 3, 28, theme.accent);
             g.text(192, 602, vol_text_, 13, theme.accent);
         }
+
+        // three dots — a drawn glyph, the font has no "⋯"; right of repeat
+        for (int i = 0; i < 3; i++) g.rect(436 + i * 7, 578, 5, 5, theme.dim);
+        if (menu_open_) {
+            g.rect(24, 360, 432, 280, theme.bg);
+            g.frame(24, 360, 432, 280, theme.line2);
+            g.text(48, 382, "ПОВТОР", 11, theme.dim);
+            const char *repeat_label = m.status().single
+                ? (m.status().repeat ? "ПОВТОР ОДНОГО" : "СТОП ПОСЛЕ ТРЕКА")
+                : (m.status().repeat ? "ПОВТОР ВСЕГО" : "ПОВТОР ВЫКЛ");
+            g.text(48, 414, repeat_label, 16, theme.fg);
+            g.hline(24, 440, 432, theme.line2);
+            g.text(48, 464, "ТАЙМЕР СНА", 11, theme.dim);
+            const char *opts[] = {"15", "30", "60", "ДО КОНЦА", "ВЫКЛ"};
+            for (int i = 0; i < 5; i++) {
+                int x = 28 + i * 84;
+                unsigned remain = (int)(g_sleep_deadline - now_) > 0 ? g_sleep_deadline - now_ : 0;
+                bool selected = (i == 3 && g_sleep_end_track) || (i == 4 && !g_sleep_deadline && !g_sleep_end_track) || (i == 0 && g_sleep_deadline && remain >= 14u * 60000u - 1000u && remain <= 16u * 60000u) || (i == 1 && g_sleep_deadline && remain >= 29u * 60000u - 1000u && remain <= 31u * 60000u) || (i == 2 && g_sleep_deadline && remain >= 59u * 60000u - 1000u && remain <= 61u * 60000u);
+                g.rect(x, 488, 78, 52, selected ? theme.accent : theme.surf);
+                g.text(x + 39, 507, opts[i], 11, selected ? theme.onacc : theme.fg, TF_CENTER);
+            }
+            if (g_sleep_end_track) g.text(240, 570, "ОСТАЛОСЬ ДО КОНЦА ТРЕКА", 12, theme.accent, TF_CENTER);
+            else if (g_sleep_deadline) {
+                unsigned remain = g_sleep_deadline - now_;
+                char t[40]; std::snprintf(t, sizeof(t), "ОСТАЛОСЬ %u:%02u", remain / 60000, (remain / 1000) % 60);
+                g.text(240, 570, t, 12, theme.accent, TF_CENTER);
+            }
+            g.text(240, 614, "ГОТОВО", 12, theme.dim, TF_CENTER);
+        }
     }
 
     bool drag(int x, int y, int dx, int dy) override {
@@ -207,10 +275,46 @@ struct Player : ScreenView {
 
     bool tap(int x, int y) override {
         MpdClient &m = mpd_client();
+        if (menu_open_) {
+            if (hit(x, y, 24, 392, 432, 48)) {
+                if (!m.connected()) app.toast("MPD недоступен");
+                else {
+                    const bool repeat = m.status().repeat;
+                    const bool single = m.status().single;
+                    if (!repeat && !single) { m.repeat(true); m.single(false); }
+                    else if (repeat && !single) { m.repeat(true); m.single(true); }
+                    else if (repeat && single) { m.repeat(false); m.single(true); }
+                    else { m.repeat(false); m.single(false); }
+                }
+                return true;
+            }
+            if (y >= 488 && y < 540) {
+                if (x >= 28 && x < 106) { g_sleep_deadline = now_ + 15u * 60000u; g_sleep_end_track = false; }
+                else if (x < 190) { g_sleep_deadline = now_ + 30u * 60000u; g_sleep_end_track = false; }
+                else if (x < 274) { g_sleep_deadline = now_ + 60u * 60000u; g_sleep_end_track = false; }
+                else if (x < 358 && m.connected() && m.has_song()) { g_sleep_end_track = true; g_sleep_songid = m.status().songid; g_sleep_deadline = 0; }
+                else { g_sleep_deadline = 0; g_sleep_end_track = false; }
+                g_sleep_volume = m.connected() ? m.status().volume : -1; g_sleep_fading = false; g_sleep_fade_at = 0;
+                g_sleep_wrapped = false;
+                g_sleep_last_elapsed = g_sleep_end_track && m.has_song() ? m.elapsed(now_) : -1.0;
+                g_sleep_last_songid = g_sleep_end_track && m.has_song() ? m.status().songid : -1;
+                if (!g_sleep_deadline && !g_sleep_end_track) {
+                    g_sleep_last_elapsed = -1.0;
+                    g_sleep_last_songid = -1;
+                    g_sleep_wrapped = false;
+                    g_sleep_volume = -1;
+                }
+                app.toast((g_sleep_deadline || g_sleep_end_track) ? "Таймер сна установлен" : "Таймер сна выключен");
+                return true;
+            }
+            menu_open_ = false;
+            return true;
+        }
         int tab = pivot_hit(tabs_, x, y);
         if (tab == 1) { app.replace("queue"); return true; }
         if (tab == 2) { app.push("library"); return true; }
         if (tab == 3) { app.replace("info"); return true; }
+        if (hit(x, y, 416, 556, 48, 44)) { menu_open_ = true; return true; }
 
         const bool has = m.connected() && m.has_song();
         const bool live = m.connected();
@@ -223,6 +327,15 @@ struct Player : ScreenView {
             m.random(!m.status().random);
             return true;
         }
+        if (hit(x, y, 326, 556, 44, 44)) {
+            if (!has) { app.toast(live ? "Нет текущего трека" : "MPD недоступен"); return true; }
+            bool was_favorite = m.favorite_current();
+            m.toggle_favorite();
+            if (!m.favorites_error().empty()) app.toast(m.favorites_error().c_str());
+            else if (m.favorites_busy()) { favorite_waiting_ = true; favorite_was_ = was_favorite; }
+            else app.toast(was_favorite ? "Убрано из избранного" : "В избранном");
+            return true;
+        }
         if (hit(x, y, 388, 556, 48, 44)) {             // repeat cycle
             if (!has) {
                 app.toast(live ? "Нет текущего трека" : "MPD недоступен");
@@ -231,8 +344,10 @@ struct Player : ScreenView {
             if (!m.status().repeat && !m.status().single) {
                 m.repeat(true);
                 m.single(false);
-            } else if (!m.status().single) {
-                m.single(true);
+            } else if (m.status().repeat && !m.status().single) {
+                m.repeat(true); m.single(true);
+            } else if (m.status().repeat && m.status().single) {
+                m.repeat(false); m.single(true);
             } else {
                 m.repeat(false);
                 m.single(false);
@@ -295,7 +410,7 @@ struct Player : ScreenView {
             if (v > 100) v = 100;
             m.setvol(v);
             char buf[24];
-            std::snprintf(buf, sizeof(buf), "VOL %d%%", v);
+            std::snprintf(buf, sizeof(buf), "Громкость %d%%", v);
             vol_text_ = buf;
             vol_until_ = now_ + 1500;
             return true;
@@ -319,5 +434,51 @@ struct Player : ScreenView {
 };
 
 } // namespace
+
+void player_sleep_tick(unsigned now) {
+    MpdClient &m = mpd_client();
+    if (!m.connected()) return;
+    if (g_sleep_end_track && m.has_song()) {
+        double elapsed = m.elapsed(now);
+        int songid = m.status().songid;
+        if (g_sleep_last_songid >= 0 &&
+            (songid != g_sleep_last_songid || elapsed < g_sleep_last_elapsed - 1.0)) {
+            g_sleep_fading = true;
+            g_sleep_wrapped = true;
+            g_sleep_deadline = now + 5000u;
+        }
+        g_sleep_last_songid = songid;
+        g_sleep_last_elapsed = elapsed;
+    }
+    bool expired = g_sleep_end_track && !g_sleep_wrapped && m.has_song() && m.status().songid != g_sleep_songid;
+    if (g_sleep_end_track && (!m.has_song() || m.status().state != "play") && !expired) expired = true;
+    if (g_sleep_deadline && (int)(now - g_sleep_deadline) >= 0) expired = true;
+    unsigned left = g_sleep_deadline ? (int)(g_sleep_deadline - now) > 0 ? g_sleep_deadline - now : 0 : 0;
+    if (g_sleep_end_track && m.has_song()) {
+        double dur = m.status().duration;
+        if (dur <= 0) dur = m.song().time;
+        double remain = dur - m.elapsed(now);
+        if (remain <= 5.0 && remain > 0) {
+            left = (unsigned)(remain * 1000);
+            if (!g_sleep_fading) g_sleep_deadline = now + left;
+            g_sleep_fading = true;
+        }
+    } else if (g_sleep_deadline && left <= 5000) g_sleep_fading = true;
+    if (g_sleep_fading && g_sleep_volume > 0 && now >= g_sleep_fade_at) {
+        int v = g_sleep_volume;
+        int step = g_sleep_deadline || g_sleep_end_track ? (int)((left + 999) / 1000) : 5;
+        int target = std::max(0, v * std::max(0, step - 1) / 5);
+        m.setvol(target);
+        g_sleep_fade_at = now + 1000;
+    }
+    if (expired || (g_sleep_fading && (int)(now - g_sleep_deadline) >= 0)) {
+        g_sleep_deadline = 0; g_sleep_end_track = false; g_sleep_fading = false;
+        g_sleep_last_elapsed = -1.0; g_sleep_last_songid = -1; g_sleep_wrapped = false;
+        m.stop();
+        if (g_sleep_volume > 0) m.setvol(g_sleep_volume);
+        g_sleep_volume = -1;
+        app.toast("Таймер сна: остановлено");
+    }
+}
 
 ScreenView *make_player() { return new Player(); }

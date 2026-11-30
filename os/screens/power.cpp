@@ -1,4 +1,5 @@
 #include "graphite.h"
+#include "power_helper.h"
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -7,6 +8,26 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+pid_t power_run_helper(bool poweroff, int *result_fd) {
+    if (result_fd) *result_fd = -1;
+    int p[2];
+    if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(p[0]);
+        dup2(p[1], STDOUT_FILENO);
+        execl("/usr/local/bin/lg-reboot", "lg-reboot",
+              poweroff ? "poweroff" : "normal", (char *)nullptr);
+        dprintf(p[1], "helper exec: %s", strerror(errno));
+        _exit(127);
+    }
+    close(p[1]);
+    if (pid < 0) { close(p[0]); return -1; }
+    if (result_fd) *result_fd = p[0];
+    else close(p[0]);
+    return pid;
+}
 
 namespace {
 
@@ -39,26 +60,18 @@ struct Power : ScreenView {
         g.rect(52, 410, 376, 56, theme.surf2);
         g.text(68, 429, reboot_label, 15, action == REBOOT && state == CONFIRM ? theme.accent : theme.fg);
         g.rect(52, 476, 376, 56, theme.surf2);
-        g.text(68, 495, state == FAILED ? "Закрыть сообщение" : "Отмена", 15, theme.dim);
+        g.text(68, 495, state == FAILED ? "Закрыть сообщение" : "Отмена", 15,
+               state == STARTING ? theme.dim : theme.fg);
         if (state == CONFIRM) g.text(52, 580, "Нажмите выбранное действие ещё раз", 13, theme.accent);
         if (state == STARTING) g.text(52, 580, "Останавливаем звук и синхронизируем…", 13, theme.accent);
         if (state == FAILED) g.text(52, 580, error, 13, theme.accent);
     }
 
     void launch() {
-        int p[2];
-        if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) { fail("Не удалось создать канал helper"); return; }
-        helper = fork();
-        if (helper == 0) {
-            close(p[0]);
-            dup2(p[1], STDOUT_FILENO);
-            execl("/usr/local/bin/lg-reboot", "lg-reboot", action == POWER_OFF ? "poweroff" : "normal", (char *)nullptr);
-            dprintf(p[1], "helper exec: %s", strerror(errno));
-            _exit(127);
-        }
-        close(p[1]);
-        if (helper < 0) { close(p[0]); helper = -1; fail("Не удалось запустить helper"); return; }
-        result_fd = p[0];
+        int fd = -1;
+        helper = power_run_helper(action == POWER_OFF, &fd);
+        if (helper < 0) { fail("Не удалось запустить helper"); return; }
+        result_fd = fd;
         state = STARTING;
         deadline = app.now + 12000;
     }
@@ -83,8 +96,13 @@ struct Power : ScreenView {
             return true;
         }
         if (hit(x, y, 52, 476, 376, 56)) {
-            if (state == FAILED) { state = IDLE; error[0] = 0; }
-            else if (state != STARTING) { state = IDLE; action = NONE; }
+            if (state == STARTING) return true;
+            // The panel is the whole screen, so resetting the state alone left
+            // it looking unchanged; "Отмена"/"Закрыть" must leave the screen.
+            error[0] = 0;
+            action = NONE;
+            state = IDLE;
+            app.back();
             return true;
         }
         return false;

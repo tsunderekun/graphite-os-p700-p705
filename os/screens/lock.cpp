@@ -2,6 +2,7 @@
 #include "mpd.h"
 #include "power_policy.h"
 #include "lock_auth.h"
+#include "lock_guard.h"
 
 #include <cstdio>
 #include <ctime>
@@ -79,7 +80,8 @@ void chevron_up(Gfx &g, int cx, int top, int half, uint16_t c) {
 }
 
 struct Lock : ScreenView {
-    int up = 0;
+    int swipe_x = 0, swipe_y = 0;
+    bool swiping = false;
     std::string pin;
     lock_auth::AttemptLimiter limiter;
     MpdClient *mpd = nullptr;
@@ -100,7 +102,7 @@ struct Lock : ScreenView {
         if (lock_auth::enabled()) {
             g.text(240, 118, "Введите PIN", 22, theme.fg, TF_CENTER);
             for (int i=0;i<(int)pin.size();i++) g.rect(240-((int)pin.size()-1)*18/2+i*18-4, 186, 8, 8, theme.accent);
-            const char *keys[]={"1","2","3","4","5","6","7","8","9","⌫","0","OK"};
+            const char *keys[]={"1","2","3","4","5","6","7","8","9","DEL","0","OK"};
             for(int i=0;i<12;i++){int x=42+(i%3)*132,y=244+(i/3)*82;g.rect(x,y,112,60,theme.surf);g.text(x+56,y+18,keys[i],20,theme.fg,TF_CENTER);}
             if (limiter.blocked(app.now)) g.text(240, 610, "Слишком много попыток · подождите", 14, theme.accent, TF_CENTER);
             g.text(240, 726, "ЛОКИРОВКА PIN · ТОЛЬКО БАРЬЕР ВХОДА", 11, theme.dim, TF_CENTER);
@@ -121,6 +123,14 @@ struct Lock : ScreenView {
             g.text(40, 430, g.fit(song_title(s), 14, 396), 14, theme.fg,
                    TF_BOLD);
             g.text(40, 454, g.fit(sub, 11, 396), 11, theme.dim);
+            // Transport controls stay below the track card and above the swipe affordance.
+            const int cy = 602;
+            g.rect(150, cy, 44, 44, theme.surf);
+            g.rect(218, cy, 44, 44, theme.surf);
+            g.rect(286, cy, 44, 44, theme.surf);
+            icon(g, "prev", 160, cy + 10, 24, theme.fg);
+            icon(g, mpd->status().state == "play" ? "pause" : "play", 228, cy + 8, 28, theme.accent);
+            icon(g, "next", 296, cy + 10, 24, theme.fg);
         }
 
         chevron_up(g, 240, 674, 12, theme.dim);
@@ -136,32 +146,39 @@ struct Lock : ScreenView {
                 if(x<42||col<0||col>2||row<0||row>3)return true;
                 int idx=row*3+col;
                 if(idx==9){if(!pin.empty())pin.pop_back();}
-                else if(idx==11){if(lock_auth::verify(pin)==lock_auth::Result::Ok){limiter.success();pin.clear();if(power_policy.wake(app.now))app.open("home");else app.toast("Ошибка записи подсветки");}else{pin.clear();limiter.reject(app.now);}}
+                else if(idx==11){if(lock_auth::verify(pin)==lock_auth::Result::Ok){limiter.success();pin.clear();if(power_policy.wake(app.now))app.back();else app.toast("Ошибка записи подсветки");}else{pin.clear();limiter.reject(app.now);}}
                 else if(pin.size()<8){int digit=idx==10?0:idx+1;pin.push_back(char('0'+digit));}
             }
             return true;
         }
-        (void)x; (void)y;
-        up = 0;
-        if (!power_policy.wake(app.now)) { app.toast("Ошибка записи подсветки"); return true; }
-        app.open("home");
+        if (mpd->connected() && mpd->has_song() && y >= 602 && y < 646) {
+            if (x >= 150 && x < 194) mpd->previous();
+            else if (x >= 218 && x < 262) mpd->toggle();
+            else if (x >= 286 && x < 330) mpd->next();
+        }
+        if (!power_policy.wake(app.now)) app.toast("Ошибка записи подсветки");
         return true;
     }
 
     bool drag(int x, int y, int dx, int dy) override {
-        if (lock_auth::enabled()) return true;
-        (void)x; (void)y; (void)dx;
-        if (dy > 0) up = 0;
-        else up += dy;
-        if (up <= -20) {
-            up = 0;
-            if (!power_policy.wake(app.now)) { app.toast("Ошибка записи подсветки"); return true; }
-            app.open("home");
-            return true;
+        if (!swiping) {
+            swipe_x = x - dx; swipe_y = y - dy;
+            swiping = true;
         }
-        return false;
+        if (dy > 0) { swipe_x = x; swipe_y = y; }
+        return true;
     }
 
+    void gesture_end(int x, int y, int dx, int dy) override {
+        (void)x; (void)y;
+        swiping = false;
+        if (lock_guard::unlock_swipe(lock_auth::enabled(), dx, dy, true)) {
+            if (!power_policy.wake(app.now)) app.toast("Ошибка записи подсветки");
+            // Return to the screen that was active before locking; Home is
+            // only the fallback when the lock was the first screen.
+            else app.back();
+        }
+    }
     bool key(int ksym, bool down) override {
         (void)ksym; (void)down;
         return lock_auth::enabled();

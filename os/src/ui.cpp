@@ -2,7 +2,9 @@
 #include "apphost.h"
 #include "osk.h"
 #include "notify.h"
+#include "battery.h"
 #include <ctime>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
@@ -57,6 +59,15 @@ void ui_bg(Gfx &g) {
     g.cv.copy_from(*bg_cache);
 }
 
+struct StatusCache {
+    unsigned at = 0;
+    BatteryInfo battery;
+    bool usb = false;
+    int h2w = 0;
+    bool wifi = false;
+};
+static StatusCache sc;
+
 static int read_int_file(const char *path, int def = -1) {
     FILE *f = std::fopen(path, "rb");
     if (!f) return def;
@@ -64,6 +75,12 @@ static int read_int_file(const char *path, int def = -1) {
     if (std::fscanf(f, "%d", &v) != 1) v = def;
     std::fclose(f);
     return v;
+}
+
+// Same override as app.cpp, so a fake jack state moves the status icon too.
+static const char *h2w_path() {
+    const char *env = std::getenv("GRAPHITE_H2W_PATH");
+    return env && *env ? env : "/sys/class/switch/h2w/state";
 }
 
 static bool read_word_is(const char *path, const char *word) {
@@ -75,26 +92,13 @@ static bool read_word_is(const char *path, const char *word) {
     return ok;
 }
 
-struct StatusCache {
-    unsigned at = 0;
-    int cap = -1;
-    bool present = false, usb = false, charging = false;
-    int h2w = 0;
-    bool wifi = false;
-};
-static StatusCache sc;
-
 static void status_read() {
     unsigned now_s = (unsigned)time(nullptr);
     if (sc.at && now_s - sc.at < 2) return;
     sc.at = now_s;
-    sc.present = read_int_file("/sys/class/power_supply/battery/present", 0) != 0;
-    sc.cap = read_int_file("/sys/class/power_supply/battery/capacity", -1);
-    sc.usb = read_int_file("/sys/class/power_supply/usb/online", 0) != 0 ||
-             read_int_file("/sys/class/power_supply/ac/online", 0) != 0;
-    sc.charging = read_word_is("/sys/class/power_supply/battery/status", "Charging") ||
-                  read_word_is("/sys/class/power_supply/battery/status", "Full");
-    sc.h2w = read_int_file("/sys/class/switch/h2w/state", 0);
+    sc.battery = battery_read();
+    sc.usb = sc.battery.usb_online || sc.battery.ac_online;
+    sc.h2w = read_int_file(h2w_path(), 0);
     sc.wifi = read_word_is("/sys/class/net/wlan0/operstate", "up");
 }
 
@@ -128,14 +132,14 @@ void ui_status(Gfx &g) {
         icon(g, "keyboard", 296, kStatusY, 18,
              osk_visible() ? theme.accent : theme.dim);
 
-    if (sc.present && sc.cap >= 0) {
+    if (sc.battery.present && sc.battery.capacity >= 0) {
         char pct[12];
-        std::snprintf(pct, sizeof(pct), "%d%%", sc.cap);
-        uint16_t pc = sc.charging ? theme.accent : theme.fg;
+        std::snprintf(pct, sizeof(pct), "%d%%", sc.battery.capacity);
+        uint16_t pc = sc.battery.status == "Charging" ? theme.accent : theme.fg;
         g.text(kBatteryTextRight, 10, pct, 12, pc, TF_RIGHT);
         g.frame(kBatteryX, 11, 16, 10, theme.fg);
         g.rect(kBatteryX + 16, 14, 2, 4, theme.fg);
-        int fill = 12 * (sc.cap < 0 ? 0 : (sc.cap > 100 ? 100 : sc.cap)) / 100;
+        int fill = 12 * sc.battery.capacity / 100;
         if (fill > 0) g.rect(kBatteryX + 2, 13, fill, 6, pc);
     } else if (sc.usb) {
         g.text(kBatteryTextRight, 10, "USB", 11, theme.dim, TF_RIGHT);

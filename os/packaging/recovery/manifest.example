@@ -1,0 +1,5 @@
+version=example-1
+boot_size=8093696
+rootfs_size=159383552
+sha256 boot.img <64-hex-character-sha256>
+sha256 rootfs.img.gz <64-hex-character-sha256>

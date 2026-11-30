@@ -92,8 +92,13 @@ void ensure_runtime_dir() {
 }
 
 bool read_dbus_file(char *out, size_t n) {
-    FILE *f = std::fopen("/tmp/dbus-graphite.address", "rb");
-    if (!f) return false;
+    int fd = ::open("/run/user/10000/dbus-graphite.address", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat fs;
+    if (::fstat(fd, &fs) != 0 || !S_ISREG(fs.st_mode) || fs.st_uid != kUid ||
+        (fs.st_mode & 0777) != 0600) { ::close(fd); return false; }
+    FILE *f = ::fdopen(fd, "rb");
+    if (!f) { ::close(fd); return false; }
     char b[512] = {0};
     bool got = std::fgets(b, sizeof b, f) != nullptr;
     std::fclose(f);
@@ -132,7 +137,7 @@ void start_dbus_session() {
     }
 
     ensure_runtime_dir();
-    std::remove("/tmp/dbus-graphite.address");
+    std::remove("/run/user/10000/dbus-graphite.address");
     int fd[2];
     if (pipe(fd) != 0) { alog("dbus pipe failed"); return; }
     pid_t pid = fork();
@@ -146,13 +151,13 @@ void start_dbus_session() {
         close(fd[0]);
         dup2(fd[1], STDOUT_FILENO);
         if (fd[1] != STDOUT_FILENO) close(fd[1]);
-        setgroups(0, nullptr);
-        if (setgid(kGid) != 0) { /* on the host we may already be unprivileged */ }
-        if (setuid(kUid) != 0) { /* same: keep going, X access still fails cleanly */ }
-        setenv("HOME", "/home/user", 1);
-        setenv("XDG_RUNTIME_DIR", "/run/user/10000", 1);
-        setenv("LC_ALL", "C.UTF-8", 1);
-        setenv("LANG", "C.UTF-8", 1);
+        if (::getuid() == 0 &&
+            (setgroups(0, nullptr) != 0 || setgid(kGid) != 0 || setuid(kUid) != 0))
+            _exit(127);
+        if (setenv("HOME", "/home/user", 1) != 0 ||
+            setenv("XDG_RUNTIME_DIR", "/run/user/10000", 1) != 0 ||
+            setenv("LC_ALL", "C.UTF-8", 1) != 0 || setenv("LANG", "C.UTF-8", 1) != 0)
+            _exit(127);
         execlp("dbus-daemon", "dbus-daemon", "--session", "--fork",
                "--print-address=1", (char *)nullptr);
         _exit(127);
@@ -178,10 +183,16 @@ void start_dbus_session() {
         if (!std::strncmp(buf, "unix:", 5) || !std::strncmp(buf, "tcp:", 4)) {
             std::snprintf(g_dbus, sizeof g_dbus, "%.*s",
                           (int)sizeof g_dbus - 1, buf);
-            FILE *f = std::fopen("/tmp/dbus-graphite.address", "w");
-            if (f) {
-                std::fprintf(f, "%s\n", g_dbus);
-                std::fclose(f);
+            int address_fd = ::open("/run/user/10000/dbus-graphite.address",
+                                    O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (address_fd >= 0 && ::fchown(address_fd, kUid, kGid) == 0 &&
+                ::fchmod(address_fd, 0600) == 0) {
+                FILE *f = ::fdopen(address_fd, "w");
+                if (f) { std::fprintf(f, "%s\n", g_dbus); std::fclose(f); }
+                else ::close(address_fd);
+            } else if (address_fd >= 0) {
+                ::close(address_fd);
+                ::unlink("/run/user/10000/dbus-graphite.address");
             }
             alog("dbus started %s", g_dbus);
         } else {
@@ -479,7 +490,8 @@ bool apphost_launch(const char *command) {
     if (pid < 0) { apphost_notify_launch(slot, t.episode, "ошибка fork"); app.toast("Не удалось запустить"); t = Task{}; return false; }
     if (pid == 0) {
         setpgid(0, 0);
-        setgroups(0, nullptr);
+        if (::setpgid(0, 0) != 0) _exit(127);
+        if (::getuid() == 0 && setgroups(0, nullptr) != 0) _exit(127);
         // Validate the authority while still privileged; the resulting path is
         // inherited by the uid-10000 GUI client. An unset value keeps Xvfb
         // host previews working without authentication.
@@ -493,24 +505,20 @@ bool apphost_launch(const char *command) {
             }
             close(authfd);
         }
-        if (setgid(kGid) != 0) { /* host preview: keep the current gid */ }
-        if (setuid(kUid) != 0) { /* host preview: dillo will not start */ }
+        if (::getuid() == 0 && (setgid(kGid) != 0 || setuid(kUid) != 0)) _exit(127);
 
         const char *disp = DisplayString(app.dpy);
-        setenv("DISPLAY", disp && *disp ? disp : ":0", 1);
-        if (xauth && *xauth) setenv("XAUTHORITY", xauth, 1);
-        setenv("HOME", "/home/user", 1);
-        setenv("USER", "user", 1);
-        setenv("LOGNAME", "user", 1);
-        setenv("PATH", "/usr/local/bin:/usr/bin:/bin", 1);
-        setenv("XDG_RUNTIME_DIR", "/run/user/10000", 1);
-        setenv("LC_ALL", "C.UTF-8", 1);
-        setenv("LANG", "C.UTF-8", 1);
-        setenv("GTK_CSD", "0", 1);
-        setenv("NO_AT_BRIDGE", "1", 1);
-        setenv("XMODIFIERS", "@im=none", 1);
-        if (g_dbus[0]) setenv("DBUS_SESSION_BUS_ADDRESS", g_dbus, 1);
-        else unsetenv("DBUS_SESSION_BUS_ADDRESS");
+        if (!disp || !*disp) disp = ":0";
+        if (setenv("DISPLAY", disp, 1) != 0) _exit(127);
+        if ((xauth && *xauth && setenv("XAUTHORITY", xauth, 1) != 0) ||
+            setenv("HOME", "/home/user", 1) != 0 || setenv("USER", "user", 1) != 0 ||
+            setenv("LOGNAME", "user", 1) != 0 || setenv("PATH", "/usr/local/bin:/usr/bin:/bin", 1) != 0 ||
+            setenv("XDG_RUNTIME_DIR", "/run/user/10000", 1) != 0 ||
+            setenv("LC_ALL", "C.UTF-8", 1) != 0 || setenv("LANG", "C.UTF-8", 1) != 0 ||
+            setenv("GTK_CSD", "0", 1) != 0 || setenv("NO_AT_BRIDGE", "1", 1) != 0 ||
+            setenv("XMODIFIERS", "@im=none", 1) != 0 ||
+            (g_dbus[0] ? setenv("DBUS_SESSION_BUS_ADDRESS", g_dbus, 1) : unsetenv("DBUS_SESSION_BUS_ADDRESS")) != 0)
+            _exit(127);
 
         execl("/bin/sh", "sh", "-c", command, (char *)nullptr);
         _exit(127);

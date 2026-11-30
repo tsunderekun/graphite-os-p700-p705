@@ -1,0 +1,79 @@
+#!/sbin/sh
+# Raw backup of p9 (boot), p17 (recovery) and p20 (rootfs/data) to the external SD.
+# Read-only with respect to partitions. Run from CWM/TWRP install-zip menu.
+
+set -u
+BOOTDEV=/dev/block/mmcblk0p9
+RECDEV=/dev/block/mmcblk0p17
+ROOTDEV=/dev/block/mmcblk0p20
+OUTBASE=/external_sd
+
+is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+if [ "$#" -eq 3 ]; then UI_FD=$2
+elif [ "$#" -eq 2 ] && is_uint "$1"; then UI_FD=$1
+else UI_FD=; fi
+ui_print() {
+    if [ -n "${UI_FD:-}" ] && [ -w "/proc/self/fd/$UI_FD" ]; then
+        printf 'ui_print %s\n' "$*" > "/proc/self/fd/$UI_FD"
+    fi
+}
+abort() { ui_print "ERROR: $*"; exit 1; }
+log() { printf '%s\n' "$*" >> "$DEST/backup.log"; }
+
+[ -b "$BOOTDEV" ] && [ -b "$ROOTDEV" ] && [ -b "$RECDEV" ] || abort 'Expected p9/p17/p20 block devices are unavailable.'
+[ -d "$OUTBASE" ] || abort '/external_sd is not mounted.'
+[ -w "$OUTBASE" ] || abort '/external_sd is not writable.'
+command -v dd >/dev/null 2>&1 || abort 'dd is missing.'
+command -v sha256sum >/dev/null 2>&1 || abort 'sha256sum is missing.'
+command -v df >/dev/null 2>&1 || abort 'df is missing.'
+
+sectors=$(cat /sys/class/block/mmcblk0p20/size 2>/dev/null || true)
+is_uint "${sectors:-}" || abort 'Cannot determine p20 size.'
+root_bytes=$((sectors * 512))
+avail_kb=$(df -k "$OUTBASE" 2>/dev/null | awk 'NR==2 {print $4}')
+is_uint "${avail_kb:-}" || abort 'Cannot determine free space on /external_sd.'
+need_kb=$(( (root_bytes / 1024) + 262144 ))
+[ "$avail_kb" -ge "$need_kb" ] || abort "Not enough space on /external_sd: need ${need_kb} KiB."
+
+stamp=$(date +%Y%m%d-%H%M%S 2>/dev/null || echo backup)
+DEST=$OUTBASE/graphite-backup-$stamp
+mkdir -p "$DEST" || abort 'Cannot create backup directory.'
+log "graphite raw backup $stamp"
+log "p9 bytes=$((16384 * 512)) p17 bytes=$((16384 * 512)) p20 bytes=$root_bytes"
+
+if grep -q "^[^ ]* $ROOTDEV " /proc/mounts 2>/dev/null; then
+    mp=$(awk -v d="$ROOTDEV" '$1==d {print $2; exit}' /proc/mounts)
+    [ "$mp" != "/" ] || abort 'p20 is the mounted root; refusing to unmount or back up.'
+    ui_print "Unmounting p20 from $mp"
+    umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || abort "Cannot unmount $mp."
+    grep -q "^[^ ]* $ROOTDEV " /proc/mounts 2>/dev/null && abort 'p20 is still mounted.'
+fi
+
+ui_print "Backup directory: $DEST"
+ui_print 'Saving boot p9...'
+dd if="$BOOTDEV" of="$DEST/p9-boot.img" bs=1M || abort 'p9 backup failed.'
+ui_print 'Saving recovery p17...'
+dd if="$RECDEV" of="$DEST/p17-recovery.img" bs=1M || abort 'p17 backup failed.'
+ui_print 'Saving rootfs p20; this may take a while...'
+dd if="$ROOTDEV" of="$DEST/p20-rootfs.img" bs=1M || abort 'p20 backup failed.'
+sync || abort 'sync failed.'
+
+[ "$(wc -c < "$DEST/p9-boot.img" | tr -d ' ')" -eq 8388608 ] || abort 'p9 backup has an unexpected size.'
+[ "$(wc -c < "$DEST/p17-recovery.img" | tr -d ' ')" -eq 8388608 ] || abort 'p17 backup has an unexpected size.'
+[ "$(wc -c < "$DEST/p20-rootfs.img" | tr -d ' ')" -eq "$root_bytes" ] || abort 'p20 backup has an unexpected size.'
+
+( cd "$DEST" && sha256sum p9-boot.img p17-recovery.img p20-rootfs.img > SHA256SUMS ) || abort 'Cannot write checksums.'
+cat > "$DEST/RESTORE.txt" <<'EOF'
+Raw restore (from recovery shell, p20 must be unmounted):
+  dd if=/external_sd/graphite-backup-<stamp>/p9-boot.img of=/dev/block/mmcblk0p9 bs=1M
+  dd if=/external_sd/graphite-backup-<stamp>/p17-recovery.img of=/dev/block/mmcblk0p17 bs=1M
+  dd if=/external_sd/graphite-backup-<stamp>/p20-rootfs.img of=/dev/block/mmcblk0p20 bs=1M
+  sync
+Check SHA256SUMS first. A wrong device path can destroy the phone.
+EOF
+sync
+
+ui_print 'Backup complete.'
+ui_print "Files: $DEST"
+ui_print 'Copy the folder off the SD card and keep the SHA256SUMS file.'
+exit 0

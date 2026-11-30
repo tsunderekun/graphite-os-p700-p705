@@ -79,6 +79,7 @@ int kv(Gfx &g, int y, const char *key, const std::string &val, bool muted = fals
 struct SetLaunch : ScreenView {
     bool nox = false;
     bool reboot_armed = false;
+    std::string mode = "shell";
     std::string session = "оболочка · X :0";
     std::string procs = "X нет";
     std::string uptime = "нет данных";
@@ -88,8 +89,10 @@ struct SetLaunch : ScreenView {
     void on_show() override { refresh(); }
 
     void refresh() {
-        std::string m = read_first("/etc/lgtest-mode");
-        nox = m == "player" || m == "nox";
+        mode = read_first("/etc/lgtest-mode");
+        if (mode.empty()) mode = "shell";
+        if (mode.size() > 16) mode.resize(16);
+        nox = mode == "player" || mode == "nox";
 
         const char *dpy = std::getenv("DISPLAY");
         session = (dpy && *dpy) ? std::string("оболочка · X ") + dpy
@@ -109,32 +112,37 @@ struct SetLaunch : ScreenView {
 
     const char *id() const override { return "set-launch"; }
 
+    // What zz-mode.start will pick for this file value.
+    std::string boot_text() const {
+        if (mode == "desktop") return "рабочий стол · X";
+        if (nox) return "плеер · без X";
+        if (mode == "shell") return "оболочка · X";
+        return mode;
+    }
+
     void draw(Gfx &g) override {
         ui_bg(g);
         ui_header(g, "Запуск", "ПОСЛЕ ПЕРЕЗАГРУЗКИ", true);
         int y = 96;
         y = ui_section(g, y, "РЕЖИМ");
 
-        g.text(24, y + 8, "Выбор режима отключён до проверки recovery-пути.", 12, theme.dim);
-        y += 44;
-
         g.rect(24, y + 8, 432, 80, theme.surf);
-        g.text(40, y + 20, "! ПРИМЕНИТСЯ ПОСЛЕ ПЕРЕЗАГРУЗКИ", 11, theme.accent);
-        g.text(40, y + 40, "Режим пишется в /etc/lgtest-mode.", 12, theme.dim);
-        g.text(40, y + 58, "Без X — только fb-плеер, без приложений.", 12,
+        g.text(40, y + 20, "! ПЕРЕКЛЮЧЕНИЕ НЕ РЕАЛИЗОВАНО", 11, theme.accent);
+        g.text(40, y + 40, "Меняется только /etc/lgtest-mode — вручную:", 12,
                theme.dim);
+        g.text(40, y + 58, "lgtest-mode shell | desktop | player", 12, theme.dim);
         y += 88;
 
-        y = kv(g, y, "СЕЙЧАС", session);
-        y = kv(g, y, "ПОСЛЕ ПЕРЕЗАГРУЗКИ",
-               nox ? "без X · player" : "оболочка · shell");
+        y = kv(g, y, "РЕЖИМ В ФАЙЛЕ", mode);
+        y = kv(g, y, "ПРИ ЗАГРУЗКЕ", boot_text());
+        y = kv(g, y, "СЕССИЯ", session);
 
         y = ui_section(g, y, "СОСТОЯНИЕ");
         y = kv(g, y, "PID", procs);
         y = kv(g, y, "UPTIME", uptime);
         y = kv(g, y, "ЕСЛИ X УПАЛ", "через 20 с плеер · свой выбор");
         y = kv(g, y, "X-СЕРВЕР", "X :0 · 16 bpp · Rotate UD");
-        y = kv(g, y, "СЕССИЯ", "session-shell · X + fbpan-ng");
+        y = kv(g, y, "СЕССИЯ · СКРИПТ", "session-shell · X + fbpan-ng");
         y = kv(g, y, "ФАЙЛ", "/etc/lgtest-mode");
 
         g.text(24, y + 8, "Перезагрузка отключена: recovery не подтверждён.", 12, theme.dim);
@@ -144,11 +152,11 @@ struct SetLaunch : ScreenView {
         g.text(240, y + 26, "ВЫКЛЮЧИТЬ…", 13, theme.fg, TF_CENTER | TF_BOLD);
 
         g.text(24, 781, "ЗАПУСК · /etc/lgtest-mode", 11, theme.dim);
-        g.text(456, 781, "shell / no-X", 11, theme.dim, TF_RIGHT);
+        g.text(456, 781, "shell · desktop · player", 11, theme.dim, TF_RIGHT);
     }
 
     bool tap(int x, int y) override {
-        if (hit(x, y, 24, 716, 432, 48)) {
+        if (hit(x, y, 24, 700, 432, 48)) {
             app.open("power");
             return true;
         }

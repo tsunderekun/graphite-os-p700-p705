@@ -94,6 +94,7 @@ struct ScreenView {
     virtual bool tap(int x, int y) { (void)x; (void)y; return false; }
     virtual bool longtap(int x, int y) { (void)x; (void)y; return false; }
     virtual bool drag(int x, int y, int dx, int dy) { (void)x; (void)y; (void)dx; (void)dy; return false; }
+    virtual void gesture_end(int x, int y, int dx, int dy) { (void)x; (void)y; (void)dx; (void)dy; }
     virtual bool key(int ksym, bool down) { (void)ksym; (void)down; return false; }
     virtual void tick(unsigned now) { (void)now; }
     virtual bool animated() const { return false; }

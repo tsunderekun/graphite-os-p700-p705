@@ -2,11 +2,12 @@
 // The USB-economy switch and the frequency limit only wrote settings keys and
 // changed nothing, so they are gone; the real sysfs values stay.
 #include "graphite.h"
+#include "battery.h"
+#include "power_policy.h"
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <string>
-#include <dirent.h>
 
 namespace {
 
@@ -32,65 +33,25 @@ std::string rd(const std::string &path) {
     return out;
 }
 
-std::string v_str(double v) {
-    char b[32];
-    std::snprintf(b, sizeof(b), "%.2f", v);
-    std::string s(b);
-    for (char &c : s) if (c == '.') c = ',';
-    return s + " В";
-}
-
-struct Pwr {
-    std::string source = "—";
-    std::string ma = "—";
-    std::string volt = "—";
-    std::string header = "НЕТ ДАННЫХ";
-    bool known = false;
-    bool battery = false;
-    int capacity = -1;
-};
+struct Pwr { BatteryInfo battery; std::string header = "НЕТ ДАННЫХ"; };
 
 Pwr read_power() {
     Pwr p;
-    DIR *d = opendir("/sys/class/power_supply");
-    if (!d) return p;
-    bool seen = false, usb = false, ac = false;
-    struct dirent *e;
-    while ((e = readdir(d)) != nullptr) {
-        if (e->d_name[0] == '.') continue;
-        std::string base = std::string("/sys/class/power_supply/") + e->d_name;
-        std::string type = rd(base + "/type");
-        std::string online = rd(base + "/online");
-        if (type == "Battery") {
-            seen = true;
-            std::string present = rd(base + "/present");
-            std::string cap = rd(base + "/capacity");
-            std::string vnow = rd(base + "/voltage_now");
-            if (!vnow.empty()) p.volt = v_str(std::atof(vnow.c_str()) / 1000000.0);
-            p.battery = present != "0";
-            if (!cap.empty() && p.battery) p.capacity = std::atoi(cap.c_str());
-        } else if (type == "USB") {
-            seen = true;
-            if (online == "1") usb = true;
-        } else if (type == "Mains") {
-            seen = true;
-            if (online == "1") ac = true;
-        }
-    }
-    closedir(d);
-    if (!seen) return p;
-    p.known = true;
-
-    if (usb) { p.source = "USB-порт ПК"; p.ma = "500 мА"; }
-    else if (ac) { p.source = "Зарядник"; p.ma = "—"; }
-    else { p.source = "нет источника"; p.ma = "—"; }
-
-    std::string src = usb ? "USB" : (ac ? "ЗАРЯДНИК" : "НЕТ ИСТОЧНИКА");
-    std::string bat = p.battery
-        ? (p.capacity >= 0 ? std::to_string(p.capacity) + " %" : "АКБ")
-        : "НЕТ АКБ";
-    p.header = src + " · " + bat;
+    p.battery = battery_read();
+    const auto &b = p.battery;
+    if (b.present) p.header = b.capacity >= 0 ? "АКБ · " + std::to_string(b.capacity) + "%" : "АКБ";
+    else if (b.valid) p.header = "БЕЗ АКБ";
+    if (b.usb_online || b.ac_online) p.header += " · ПИТАНИЕ ПОДКЛЮЧЕНО";
     return p;
+}
+
+std::string voltage_text(long long uv) {
+    if (uv <= 0) return "";
+    char b[32];
+    std::snprintf(b, sizeof(b), "%.1f В", uv / 1000000.0);
+    std::string s(b);
+    for (char &c : s) if (c == '.') c = ',';
+    return s;
 }
 
 std::string cpu_freq() {
@@ -185,48 +146,55 @@ struct Power : ScreenView {
         ui_header(g, "Питание", pwr.header.c_str(), true);
 
         section(g, 96, "СОСТОЯНИЕ");
-        std::string batt = pwr.known
-            ? (pwr.battery ? (pwr.capacity >= 0 ? std::to_string(pwr.capacity) + " %" : "АКБ")
-                           : "нет АКБ")
-            : "—";
-        kv(g, 124, "БАТАРЕЯ",
-           pwr.known ? batt + " · " + pwr.volt : "—", !pwr.known, true);
-        kv(g, 180, "ИСТОЧНИК",
-           pwr.known ? pwr.source + " · " + pwr.ma : "—", !pwr.known, false);
-        kv(g, 236, "ДАТЧИКИ", "тока и температуры нет", true, false);
+        const auto &b = pwr.battery;
+        std::string batt = b.present ? (b.capacity >= 0 ? std::to_string(b.capacity) + "%" : "есть") :
+                           (b.valid ? "нет" : "нет данных");
+        std::string volts = b.present ? voltage_text(b.voltage_uv) : "";
+        if (!volts.empty()) batt += " · " + volts;
+        kv(g, 124, "БАТАРЕЯ", batt, !b.valid, true);
+        const char *state = !b.valid ? "Неизвестно" : b.status == "Charging" ? "Заряжается" :
+            b.status == "Full" ? "Полная" : b.status == "Discharging" ? "Разряжается" : "Неизвестно";
+        kv(g, 180, "СОСТОЯНИЕ", state, !b.valid || std::string(state) == "Неизвестно", false);
+        const char *source = b.usb_online ? "USB" : b.ac_online ? "Адаптер" : "Нет";
+        kv(g, 236, "ИСТОЧНИК", source, !b.usb_online && !b.ac_online, false);
+        kv(g, 292, "ТОК И МОЩНОСТЬ", "измерение недоступно", true, false);
 
-        section(g, 292, "СИСТЕМА");
-        kv(g, 320, "ЧАСТОТА", freq, freq == "—", true);
-        kv(g, 376, "GOVERNOR", gov, gov == "—", false);
-        kv(g, 432, "ЗАГРУЗКА", load, load == "—", false);
-        kv(g, 488, "ПАМЯТЬ · СВОБОДНО", mem, mem == "—", false);
+        section(g, 348, "СИСТЕМА");
+        kv(g, 376, "ЧАСТОТА", freq, freq == "—", true);
+        kv(g, 432, "GOVERNOR", gov, gov == "—", false);
+        kv(g, 488, "ЗАГРУЗКА", load, load == "—", false);
+        kv(g, 544, "ПАМЯТЬ · СВОБОДНО", mem, mem == "—", false);
 
-        section(g, 544, "ДЕЙСТВИЯ");
-        button(g, 572, "ЗАБЛОКИРОВАТЬ СЕЙЧАС");
-        button(g, 628, "ВЫКЛЮЧИТЬ…");
+        section(g, 600, "ДЕЙСТВИЯ");
+        button(g, 628, "ЗАБЛОКИРОВАТЬ СЕЙЧАС");
+        button(g, 684, "ВЫКЛЮЧИТЬ…");
 
         // Two long-standing caveats, as notes instead of two more 56 px rows:
         // the screen has no room left for rows above the footer.
-        g.text(24, 692, "Сон не подтверждён: wakeup-источников нет",
-               11, theme.dim);
-        g.text(24, 712, "Пики тока до 500 мА могут привести к ребуту",
+        g.text(24, 740, "Сон не подтверждён: wakeup-источников нет",
                11, theme.dim);
 
-        std::string foot = !pwr.known ? "ПИТАНИЕ · нет данных"
-                         : (pwr.battery ? "ПИТАНИЕ · АКБ" : "ПИТАНИЕ · без АКБ");
+        std::string foot = !b.valid ? "ПИТАНИЕ · нет данных"
+                         : (b.present ? "ПИТАНИЕ · АКБ" : "ПИТАНИЕ · без АКБ");
         g.text(24, 781, foot, 11, theme.dim);
-        g.text(456, 781, pwr.known ? pwr.ma + " · " + pwr.volt : "нет данных",
+        g.text(456, 781, b.usb_online ? "USB подключён" : b.ac_online ? "адаптер подключён" : "",
                11, theme.dim, TF_RIGHT);
     }
 
     bool tap(int x, int y) override {
         if (hit(x, y, 0, 32, 64, 64)) { app.back(); return true; }
 
-        if (hit(x, y, 0, 572, 480, 48)) { app.open("lock"); return true; }
-        if (hit(x, y, 0, 628, 480, 48)) { app.open("power"); return true; }
+        if (hit(x, y, 0, 628, 480, 48)) {
+            // Lock through the policy, otherwise the panel keeps the current
+            // brightness and only the PIN screen is shown.
+            power_policy.lock(app.now);
+            app.open("lock");
+            return true;
+        }
+        if (hit(x, y, 0, 684, 480, 48)) { app.open("power"); return true; }
 
-        if (hit(x, y, 0, 236, 480, 56)) {
-            app.toast("Нет current_now и batt_therm: датчиков тока и температуры нет");
+        if (hit(x, y, 0, 292, 480, 56)) {
+            app.toast("Ток и мощность не измеряются");
             return true;
         }
         return false;

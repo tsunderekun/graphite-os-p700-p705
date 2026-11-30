@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+# Restore the wall clock from /etc/last-time before Wi-Fi and the session.
+#
+# The P705 has no working RTC (hwclock finds no device). On boot the kernel
+# starts at a bogus date, and until /etc/local.d/time.start runs (default
+# runlevel, after the boot runlevel) every timestamp is wrong: the Wi-Fi
+# supervisor's log lines and /run/wifi-supervisor.state were written in 2025,
+# which made the UI show a stale state right after boot.
+#
+# /etc/local.d/time.start keeps writing /etc/last-time every minute; this
+# service only reads it, early enough for every boot-runlevel service.
+description="Restore wall clock from /etc/last-time"
+
+depend() {
+	need localmount
+	before wifi
+	before local
+}
+
+start() {
+	ebegin "Restoring clock from /etc/last-time"
+	if [ -s /etc/last-time ] && date -u -s "@$(cat /etc/last-time)" 2>/dev/null; then
+		eend 0 "$(date '+%Y-%m-%d %H:%M:%S')"
+	else
+		ewend 0 "no saved time; chrony will set the clock after Wi-Fi"
+	fi
+	return 0
+}

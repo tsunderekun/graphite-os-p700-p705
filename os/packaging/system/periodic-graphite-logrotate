@@ -1,0 +1,52 @@
+#!/bin/sh
+# Hourly /var/log maintenance for graphite.
+# Install as /etc/periodic/hourly/graphite-logrotate (mode 0755); busybox
+# crond runs /etc/periodic/hourly/* once an hour.
+#
+# 1. size-triggered logrotate for /etc/logrotate.d/graphite, so a runaway log
+#    is cut within an hour instead of waiting for the daily run;
+# 2. Xorg.0.log cap at 256 KiB by *allocated* size (du), see below;
+# 3. warn (log only) when the whole /var/log exceeds the 2 MiB budget.
+#
+# Never kills or restarts anything: safe to run while X/mpd/shell are up.
+
+set -u
+
+LOG_TAG=graphite-logrotate
+
+/usr/sbin/logrotate /etc/logrotate.d/graphite >/dev/null 2>&1 || \
+	logger -t "$LOG_TAG" "logrotate failed with status $?"
+
+# Xorg.0.log: Xorg writes through a stdio FILE and does not reopen it when the
+# file is truncated from outside, so after the first rotation its offset stays
+# large and `ls -l` shows a big file that is mostly a hole. Counting allocated
+# blocks (du -k) rotates only when real data has accumulated; appending the
+# last 256 KiB to the archive keeps the crash-relevant tail.
+XLOG=/var/log/Xorg.0.log
+if [ -f "$XLOG" ]; then
+	used=$(du -k "$XLOG" 2>/dev/null | awk '{print $1; exit}')
+	case "$used" in
+	'' | *[!0-9]*) used=0 ;;
+	esac
+	if [ "$used" -ge 256 ]; then
+		tmp="$XLOG.1.gz.tmp"
+		if tail -c 262144 "$XLOG" 2>/dev/null | gzip -c >"$tmp" 2>/dev/null &&
+			[ -s "$tmp" ]; then
+			mv -f "$tmp" "$XLOG.1.gz" && : >"$XLOG" || \
+				logger -t "$LOG_TAG" "cannot rotate $XLOG"
+		else
+			rm -f "$tmp"
+			logger -t "$LOG_TAG" "cannot compress $XLOG"
+		fi
+	fi
+fi
+
+total=$(du -sk /var/log 2>/dev/null | awk '{print $1; exit}')
+case "$total" in
+'' | *[!0-9]*) total=0 ;;
+esac
+if [ "$total" -gt 2048 ]; then
+	logger -t "$LOG_TAG" "WARN: /var/log is ${total} KiB, budget is 2048 KiB"
+fi
+
+exit 0

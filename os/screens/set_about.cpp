@@ -1,4 +1,6 @@
 #include "graphite.h"
+#include "notify.h"
+#include "power_policy.h"
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <cstdio>
@@ -6,6 +8,7 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace {
@@ -105,6 +108,14 @@ bool copy_file(const char *src, const char *dst) {
     std::fclose(out);
     std::fclose(in);
     return ok;
+}
+
+bool write_sys(const char *path, const char *val) {
+    int fd = ::open(path, O_WRONLY);
+    if (fd < 0) return false;
+    ssize_t n = ::write(fd, val, std::strlen(val));
+    ::close(fd);
+    return n == (ssize_t)std::strlen(val);
 }
 
 bool write_text(const char *path, const std::string &text) {
@@ -217,22 +228,37 @@ struct SetAbout : ScreenView {
     bool scrollable() const override { return true; }
     int content_height(int) const override { return 760; }
 
+    // Defaults match what app.cpp / session-shell / notify.cpp read at boot.
+    // Written and applied at once: the old code wrote a dead "timeout" key and
+    // left the timers and the backlight untouched until a reboot.
     void do_reset() {
         bool bak = copy_file("/etc/lgtest-settings", "/etc/lgtest-settings.bak");
-        settings_save_key("theme", "graphite");
-        settings_save_key("accent", "");
-        settings_save_key("tex", "auto");
-        settings_save_key("brightness", "150");
-        settings_save_key("timeout", "30");
+        static const struct { const char *k, *v; } d[] = {
+            {"theme", "graphite"},  {"accent", ""},     {"tex", "auto"},
+            {"brightness", "150"},  {"dim_after", "10"}, {"lock_after", "30"},
+            {"dim_brightness", "40"}, {"btnlight", "on"}, {"wifi", "1"},
+        };
+        bool ok = true;
+        for (const auto &e : d)
+            if (!settings_save_key(e.k, e.v)) ok = false;
+
         theme_set("graphite", nullptr);
+        notify_set_dnd(false);
+        write_sys("/sys/class/leds/button-backlight/brightness", "255");
+
+        // Timers, then the level itself so dim/wake keeps 150.
+        power_policy.configure(10000, 30000, 150, 40);
+        if (!power_policy.set_brightness(150)) ok = false;
         app.invalidate();
-        app.toast(bak ? "Настройки сброшены · .bak сохранён"
-                      : "Настройки сброшены · умолчания");
+
+        if (!ok) app.toast("Сброшено не полностью · проверьте /etc/lgtest-settings");
+        else app.toast(bak ? "Настройки сброшены · .bak сохранён"
+                           : "Настройки сброшены · умолчания");
     }
 
     void copy_info() {
         std::string t;
-        t += "LG Optimus L7 P700 (u0)\n";
+        t += "LG Optimus L7 P705 (u0)\n";
         t += "SoC: MSM7227A · Cortex-A5 1 ГГц\n";
         t += "Экран: 480×800 · RGB565 · LG4573B\n";
         t += "Память: " + mem + "\n";
@@ -251,11 +277,11 @@ struct SetAbout : ScreenView {
 
     void draw(Gfx &g) override {
         ui_bg(g);
-        ui_header(g, "О телефоне", "P700 · U0", true);
+        ui_header(g, "О телефоне", "P705 · U0", true);
         g.begin_body(96, 760, scroll_y);
         int y = 96;
         y = ui_section(g, y, "СВЕДЕНИЯ");
-        y = kv(g, y, "МОДЕЛЬ", "LG Optimus L7 P700 (u0)");
+        y = kv(g, y, "МОДЕЛЬ", "LG Optimus L7 P705 (u0)");
         y = kv(g, y, "SOC", "MSM7227A · Cortex-A5 1 ГГц");
         y = kv(g, y, "ЭКРАН", "480×800 · RGB565 · LG4573B");
         y = kv(g, y, "ПАМЯТЬ", mem);
@@ -270,7 +296,7 @@ struct SetAbout : ScreenView {
         y = row(g, y, "Время и дата", ("RTC · " + tz).c_str(), now, false);
         y = row(g, y, reset_armed ? "Подтвердить сброс" : "Сброс настроек",
                 reset_armed ? "ещё один тап · файл .bak"
-                            : "тема, акцент, текстура, яркость, таймаут",
+                            : "тема, яркость, таймеры, кнопки, Wi-Fi",
                 "", reset_armed);
 
         g.rect(24, y + 8, 432, 48, theme.surf);
@@ -282,7 +308,7 @@ struct SetAbout : ScreenView {
         y += 24;
 
         g.end_body();
-        g.text(24, 781, "О ТЕЛЕФОНЕ · P700", 11, theme.dim);
+        g.text(24, 781, "О ТЕЛЕФОНЕ · P705", 11, theme.dim);
         g.text(456, 781, "u0 · RGB565", 11, theme.dim, TF_RIGHT);
     }
 

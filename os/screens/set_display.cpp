@@ -2,6 +2,7 @@
 //
 // Grid: 24 px side margins, 432 px column, 8 px rhythm (see DESIGN-SYSTEM.md).
 #include "graphite.h"
+#include "power_policy.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -115,8 +116,14 @@ struct DisplayScreen : ScreenView {
 
     void tick(unsigned now) override {
         if (pending && now - pending_at >= 400) {
-            if (!write_brightness(bright)) app.toast("Ошибка записи яркости sysfs");
-            else save_key("brightness", std::to_string(bright).c_str());
+            if (!write_brightness(bright)) {
+                app.toast("Ошибка записи яркости sysfs");
+            } else {
+                save_key("brightness", std::to_string(bright).c_str());
+                // The policy restores this level after dim/wake; without the
+                // update it would bring back the value read at boot.
+                (void)power_policy.set_brightness(bright);
+            }
             pending = false;
         }
     }

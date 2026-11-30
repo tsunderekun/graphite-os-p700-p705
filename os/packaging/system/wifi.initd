@@ -1,0 +1,126 @@
+#!/sbin/openrc-run
+# wifi — single owner of the WLAN stack (wpa_supplicant + udhcpc watchdog).
+#
+# Started in the boot runlevel (before `local`, which starts X) and also
+# added to the default runlevel: OpenRC orders services only within one
+# runlevel, and `local` lives in boot. After networkmanager/routewrangler
+# when those are in the same runlevel (NM keeps wlan0/p2p0 unmanaged).
+# start() waits at most WIFI_WAIT_READY seconds (~30) for
+# "associated + IPv4"; after that the boot continues anyway, the supervisor
+# keeps working in the background.
+#
+# start() is a no-op when /etc/lgtest-settings contains wifi=0 (written by the
+# network screen), so "Wi-Fi off" survives a reboot.
+#
+# stop() tears the stack down for `rc-service wifi stop` (the screen's
+# Wi-Fi switch): DHCP client, supplicant, link down, address flushed. The
+# kernel modules are never unloaded — notes/WIFI-ROBUSTNESS.md forbids
+# rmmod/unbind as a first reaction to an outage.
+#
+# Install: see packaging/system/install.sh
+#   cp wifi.initd /etc/init.d/wifi; chmod 0755
+#   rc-update add wifi boot; rc-update add wifi default
+
+description="Wi-Fi supervisor (wpa_supplicant + DHCP watchdog)"
+command="/usr/local/bin/wifi-supervisor"
+pidfile="/run/wifi-supervisor.pid"
+statefile="/run/wifi-supervisor.state"
+: "${WIFI_WAIT_READY:=30}"
+
+depend() {
+	need localmount
+	after networkmanager routewrangler
+	before local
+}
+
+start() {
+	# The network screen stores wifi=0/1; honour it so "off" survives a reboot.
+	# Mark the service stopped: returning 0 without doing anything made OpenRC
+	# treat it as started, and a later `rc-service wifi start` was ignored
+	# ("already been started") until the next boot.
+	wifi_setting=$(sed -n 's/^wifi=//p' /etc/lgtest-settings 2>/dev/null | head -n 1)
+	if [ "$wifi_setting" = "0" ]; then
+		einfo "wifi=0 in /etc/lgtest-settings; supervisor not started"
+		if command -v mark_service_stopped >/dev/null 2>&1; then
+			mark_service_stopped
+		fi
+		return 0
+	fi
+	ebegin "Starting Wi-Fi supervisor"
+	if [ -s "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+		eend 0 "already running"
+		return 0
+	fi
+	start-stop-daemon --start --background --make-pidfile \
+		--pidfile "$pidfile" --exec "$command" || {
+		eend 1
+		return 1
+	}
+
+	i=0
+	while [ "$i" -lt "$WIFI_WAIT_READY" ]; do
+		if grep -q '^wpa_state=COMPLETED' "$statefile" 2>/dev/null &&
+			grep -q '^ip=[0-9]' "$statefile" 2>/dev/null; then
+			break
+		fi
+		kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null || break
+		sleep 1
+		i=$((i + 1))
+	done
+
+	if grep -q '^wpa_state=COMPLETED' "$statefile" 2>/dev/null; then
+		eend 0
+	else
+		ewend 0 "wlan0 is not associated yet; the supervisor keeps trying"
+	fi
+}
+
+stop() {
+	ebegin "Stopping Wi-Fi supervisor"
+	if [ -s "$pidfile" ]; then
+		pid=$(cat "$pidfile")
+		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+			kill -TERM "$pid" 2>/dev/null
+			i=0
+			while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
+				sleep 1
+				i=$((i + 1))
+			done
+			if kill -0 "$pid" 2>/dev/null; then
+				kill -KILL "$pid" 2>/dev/null
+			fi
+		fi
+	fi
+	rm -f "$pidfile"
+	rm -rf /run/wifi-supervisor.lock
+
+	# Release the radio. Only the udhcpc that belongs to wlan0 is touched.
+	for p in $(pidof udhcpc 2>/dev/null); do
+		if tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q 'wlan0'; then
+			kill -TERM "$p" 2>/dev/null
+		fi
+	done
+	if pidof wpa_supplicant >/dev/null 2>&1; then
+		kill -TERM $(pidof wpa_supplicant) 2>/dev/null
+		i=0
+		while [ "$i" -lt 5 ] && pidof wpa_supplicant >/dev/null 2>&1; do
+			sleep 1
+			i=$((i + 1))
+		done
+		if pidof wpa_supplicant >/dev/null 2>&1; then
+			kill -KILL $(pidof wpa_supplicant) 2>/dev/null
+		fi
+	fi
+	ip link set wlan0 down 2>/dev/null
+	ip addr flush dev wlan0 2>/dev/null
+	eend 0
+}
+
+status() {
+	if [ -s "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+		einfo "status: started"
+		return 0
+	fi
+	einfo "status: stopped"
+	return 3
+}

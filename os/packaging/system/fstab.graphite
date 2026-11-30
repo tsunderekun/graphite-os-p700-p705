@@ -1,0 +1,28 @@
+# graphite OS — /etc/fstab (prepared on the host; install with
+# `sh install.sh --fstab --root-uuid <UUID>`).
+#
+# ROOT UUID — replace CHANGEME with the UUID of the CURRENT rootfs:
+#     blkid /dev/mmcblk0p20              # UUID="...."
+#     cat /proc/cmdline                  # pmos_root_uuid=....
+# Both must match. On postmarketOS the kernel mounts / from pmos_root_uuid in
+# the boot cmdline; this line is kept for mount -a, recovery and image
+# tooling. A wrong UUID makes localmount fail and can keep `local`/the
+# session from starting, so verify it before installing.
+#
+# noatime for / is also applied at boot by /etc/local.d/remount-noatime.start,
+# because OpenRC does not remount an already-mounted root from this file.
+# `data=ordered` is the ext4 default; it is listed for explicitness only.
+#
+# /tmp on tmpfs: 32 MiB is deliberate (400 MiB RAM, zram swap). Everything
+# written to /tmp lives in RAM and disappears on reboot. Do NOT add noexec:
+# debug scripts are copied to /tmp and executed there. If 32 MiB turns out to
+# be too small on the device, test `mount -o remount,size=48m /tmp` first.
+#
+# Install script keeps the active non-root/non-/tmp lines from the current
+# /etc/fstab (e.g. the SD card mount), so this file must not list them.
+
+UUID=CHANGEME	/	ext4	rw,noatime,data=ordered	0 0
+tmpfs		/tmp	tmpfs	size=32m,mode=1777,nosuid,nodev	0 0
+
+# Example only (the installer preserves the real active SD line):
+# UUID=384D-6AF2	/media/sd	vfat	utf8,umask=000	0 0

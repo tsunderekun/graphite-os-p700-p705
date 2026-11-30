@@ -7,6 +7,7 @@ ScreenView *make_player();
 ScreenView *make_queue();
 ScreenView *make_info();
 ScreenView *make_library();
+ScreenView *make_playlists();
 ScreenView *make_apps();
 ScreenView *make_edit();
 

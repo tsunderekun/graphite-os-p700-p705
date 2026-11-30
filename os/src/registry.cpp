@@ -10,6 +10,7 @@ static const Entry table[] = {
     {"queue", make_queue},
     {"info", make_info},
     {"library", make_library},
+    {"playlists", make_playlists},
     {"apps", make_apps},
     {"edit", make_edit},
     {"shade", make_shade},

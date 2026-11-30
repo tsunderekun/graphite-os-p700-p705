@@ -1,0 +1,60 @@
+#!/sbin/sh
+# Read-only recovery preflight for graphite OS on LG P700/P705 (u0).
+# Writes a report to /tmp and to the first writable SD path. It never writes
+# to boot, rootfs or any other block device.
+
+set -u
+OUT=/tmp/graphite-preflight.txt
+: > "$OUT" || exit 1
+
+is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+if [ "$#" -eq 3 ]; then UI_FD=$2
+elif [ "$#" -eq 2 ] && is_uint "$1"; then UI_FD=$1
+else UI_FD=; fi
+ui_print() {
+    if [ -n "${UI_FD:-}" ] && [ -w "/proc/self/fd/$UI_FD" ]; then
+        printf 'ui_print %s\n' "$*" > "/proc/self/fd/$UI_FD"
+    fi
+}
+
+log() { printf '%s\n' "$*" >> "$OUT"; }
+
+log "graphite preflight $(date 2>/dev/null || echo no-date)"
+log "uname: $(uname -a 2>/dev/null)"
+log "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+log "recovery: $(getprop ro.cwm.version 2>/dev/null || true) $(getprop ro.build.version.incremental 2>/dev/null || true)"
+log "device: $(getprop ro.product.device 2>/dev/null || true) $(getprop ro.product.model 2>/dev/null || true)"
+log ""
+log "== block devices =="
+ls -l /dev/block/mmcblk0p* 2>/dev/null >> "$OUT"
+log ""
+log "== sizes =="
+for p in 9 17 20; do
+    s=$(cat "/sys/class/block/mmcblk0p$p/size" 2>/dev/null || true)
+    log "p$p sectors=$s bytes=$(( ${s:-0} * 512 ))"
+done
+log ""
+log "== partitions =="
+cat /proc/partitions 2>/dev/null >> "$OUT"
+log ""
+log "== mounts =="
+cat /proc/mounts 2>/dev/null >> "$OUT"
+log ""
+log "== tools =="
+for t in unzip gzip sha256sum blockdev dd cmp head awk grep; do
+    if command -v "$t" >/dev/null 2>&1; then log "$t: $(command -v "$t")"; else log "$t: MISSING"; fi
+done
+log ""
+log "== memory / storage =="
+free 2>/dev/null >> "$OUT"
+df -h 2>/dev/null >> "$OUT"
+
+for d in /external_sd /sdcard /data/media/0 /tmp; do
+    if [ -d "$d" ] && cp "$OUT" "$d/graphite-preflight.txt" 2>/dev/null; then
+        ui_print "Preflight report: $d/graphite-preflight.txt"
+        break
+    fi
+done
+ui_print "Preflight complete. Nothing was written to p9/p20."
+ui_print "Copy graphite-preflight.txt from the SD card or /tmp."
+exit 0

@@ -1,0 +1,63 @@
+#!/sbin/openrc-run
+# lastkmsg — keep the previous boot's kernel log.
+#
+# On the 3.4 LG kernel /proc/last_kmsg appears after a reboot and is replaced
+# by the next boot. This one-shot runs in the boot runlevel after localmount
+# (so /var/log on the rootfs is writable) and before the `local` service that
+# starts the session/X. It never fails the boot.
+#
+# Install: cp lastkmsg.initd /etc/init.d/lastkmsg; chmod 755; rc-update add lastkmsg boot
+
+description="Save /proc/last_kmsg from the previous boot"
+description_save="Copy /proc/last_kmsg to /var/log/last_kmsg.prev now"
+extra_started_commands="save"
+
+LK_SRC=/proc/last_kmsg
+LK_DST=/var/log/last_kmsg.prev
+LK_MAX=262144
+
+_save_last_kmsg() {
+	# /proc files often report size 0 in stat(2), so test readability and the
+	# copied result, not `[ -s "$LK_SRC" ]`.
+	[ -r "$LK_SRC" ] || return 0
+
+	_lk_tmp="$LK_DST.tmp.$$"
+	if ! cp "$LK_SRC" "$_lk_tmp" 2>/dev/null; then
+		rm -f "$_lk_tmp"
+		return 0
+	fi
+	if [ ! -s "$_lk_tmp" ]; then
+		# empty file: keep the previous copy instead of overwriting it
+		rm -f "$_lk_tmp"
+		return 0
+	fi
+
+	if [ "$(wc -c <"$_lk_tmp")" -gt "$LK_MAX" ]; then
+		# panic/oops lines are at the end of last_kmsg: keep the tail
+		if tail -c "$LK_MAX" "$_lk_tmp" >"$_lk_tmp.tail" 2>/dev/null; then
+			mv -f "$_lk_tmp.tail" "$_lk_tmp"
+		fi
+		rm -f "$_lk_tmp.tail"
+	fi
+
+	chmod 0640 "$_lk_tmp" 2>/dev/null
+	mv -f "$_lk_tmp" "$LK_DST"
+	return 0
+}
+
+depend() {
+	after localmount
+	before local
+}
+
+start() {
+	ebegin "Saving /proc/last_kmsg"
+	_save_last_kmsg
+	eend 0
+}
+
+save() {
+	ebegin "Saving /proc/last_kmsg"
+	_save_last_kmsg
+	eend 0
+}

@@ -194,8 +194,8 @@ struct Apps : ScreenView {
     }
 
     bool tap(int x, int y) override {
+        if (searching && y >= 64 && y < 108) { if (x >= 400) { query.clear(); scroll=0; } else keyboard_open=true; return true; }
         if (y >= 32 && y < 96 && x >= 64 && x < 300) { searching = !searching; query.clear(); scroll = 0; return true; }
-        if (searching && y >= 64 && y < 104) { if (x >= 400) { query.clear(); scroll=0; } else keyboard_open=true; return true; }
         if (searching && keyboard_open && y >= 512) {
             InputEvent e = keyboard.hit(x,y);
             if (e.action == InputAction::Character) query.insert(e.codepoint);

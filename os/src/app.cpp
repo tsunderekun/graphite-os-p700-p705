@@ -3,8 +3,12 @@
 #include "apphost.h"
 #include "osk.h"
 #include "power_policy.h"
+#include "power_helper.h"
 #include "lock_auth.h"
+#include "lock_guard.h"
 #include "notify.h"
+#include "battery.h"
+#include "mime.h"
 #include <X11/Xutil.h>
 #include <X11/XKBlib.h>
 #include <X11/keysym.h>
@@ -23,6 +27,7 @@
 #include <fcntl.h>
 
 App app;
+extern void player_sleep_tick(unsigned now);   // player screen, shell lifetime
 extern unsigned long gfx_text_us, gfx_textw_us;
 static bool write_backlight(int value) {
     int fd = ::open("/sys/class/leds/lcd-backlight/brightness", O_WRONLY);
@@ -63,6 +68,114 @@ static unsigned ms_now() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
+}
+
+// ── battery alarms ─────────────────────────────────────────────────────
+// battery_read() is cached for 2 s, so polling it from the event loop is cheap.
+static void battery_tick() {
+    static BatteryMonitor mon;
+    const BatteryInfo b = battery_read();
+    if (b.capacity < 0) return;   // missing/garbage capacity: no fake levels
+    const int alerts = battery_step(mon, b.capacity, b.status);
+    char text[96];
+    if (alerts & BATTERY_ALERT_WARN_15) {
+        std::snprintf(text, sizeof(text), "Низкий заряд: %d%% — подключите зарядку",
+                      b.capacity);
+        NotifySpec s{"battery", "low-15", "Низкий заряд", text,
+                     (unsigned)std::time(nullptr), N_NORMAL, false};
+        notify_push(s);
+        app.toast(text, 4000);
+    }
+    if (alerts & BATTERY_ALERT_WARN_5) {
+        std::snprintf(text, sizeof(text), "Критический заряд: %d%%", b.capacity);
+        NotifySpec s{"battery", "low-5", "Критический заряд", text,
+                     (unsigned)std::time(nullptr), N_HIGH, false};
+        notify_push(s);
+        app.toast(text, 4000);
+    }
+    if (alerts & BATTERY_ALERT_POWEROFF) {
+        int fd = -1;
+        pid_t pid = power_run_helper(true, &fd);
+        if (fd >= 0) close(fd);
+        if (pid < 0) {
+            std::fprintf(stderr, "graphite: battery poweroff helper failed\n");
+            app.toast("Батарея разряжена, выключение не удалось", 5000);
+        } else {
+            app.toast("Батарея разряжена — выключаем", 10000);
+        }
+    }
+}
+
+// ── headphones ─────────────────────────────────────────────────────────
+// Device tests can point GRAPHITE_H2W_PATH at a tmp file instead of the jack.
+static const char *h2w_path() {
+    const char *env = std::getenv("GRAPHITE_H2W_PATH");
+    return env && *env ? env : "/sys/class/switch/h2w/state";
+}
+
+static int read_h2w() {
+    FILE *f = std::fopen(h2w_path(), "rb");
+    if (!f) return -1;
+    int v = -1;
+    if (std::fscanf(f, "%d", &v) != 1) v = -1;
+    std::fclose(f);
+    return v;
+}
+
+// Pause only on the plugged -> unplugged transition, so MPD is not hit every
+// frame. The switch reports 2 (headphones), 4 (headset) or their combination.
+static void jack_tick(unsigned now) {
+    static int last = -1;
+    static unsigned at = 0;
+    if (at && now - at < 500) return;
+    at = now;
+    int h2w = read_h2w();
+    if (h2w < 0) return;   // unreadable switch: keep the previous state
+    const bool unplugged = last > 0 && h2w == 0;
+    last = h2w;
+    if (!unplugged) return;
+    MpdClient &m = mpd_client();
+    if (!m.connected() || m.status().state != "play") return;
+    m.pause(true);
+    m.tick(now);   // deliver the pause now, not on the next screen tick
+}
+
+// ── lock grab ──────────────────────────────────────────────────────────
+static bool lock_grab_active = false;
+static unsigned lock_grab_retry = 0;
+
+// Own the keyboard and pointer while the lock screen is on top. owner_events
+// is False and the grab window is our fullscreen shell window, so PIN keys and
+// swipe touches still arrive as before. A busy server (AlreadyGrabbed) is
+// retried at most every 250 ms; until then the lock works without the grab.
+static void lock_grab_tick(unsigned now) {
+    const bool want = app.top() && !std::strcmp(app.top()->id(), "lock");
+    if (!want) {
+        if (lock_grab_active) {
+            XUngrabPointer(app.dpy, CurrentTime);
+            XUngrabKeyboard(app.dpy, CurrentTime);
+            lock_grab_active = false;
+        }
+        lock_grab_retry = 0;
+        return;
+    }
+    if (lock_grab_active) return;
+    if (lock_grab_retry && (int)(now - lock_grab_retry) < 0) return;
+    if (XGrabKeyboard(app.dpy, app.win, False, GrabModeAsync, GrabModeAsync,
+                      CurrentTime) != GrabSuccess) {
+        lock_grab_retry = now + 250;
+        return;
+    }
+    if (XGrabPointer(app.dpy, app.win, False,
+                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                     GrabModeAsync, GrabModeAsync, None, None,
+                     CurrentTime) != GrabSuccess) {
+        XUngrabKeyboard(app.dpy, CurrentTime);
+        lock_grab_retry = now + 250;
+        return;
+    }
+    lock_grab_active = true;
+    lock_grab_retry = 0;
 }
 
 bool App::init() {
@@ -158,16 +271,12 @@ bool App::init() {
 ScreenView *App::top() { return stack.empty() ? nullptr : stack.back(); }
 
 bool App::open_file(const std::string &path) {
-    std::string name = path.substr(path.find_last_of('/') == std::string::npos
-                                       ? 0 : path.find_last_of('/') + 1);
-    for (char &c : name) c = (char)std::tolower((unsigned char)c);
     const char *target = nullptr;
-    if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".txt") == 0) target = "reader";
-    else if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".fb2") == 0) target = "reader";
-    else if (name.size() >= 8 && name.compare(name.size() - 8, 8, ".fb2.zip") == 0) target = "reader";
-    else if ((name.size() >= 4 && name.compare(name.size() - 4, 4, ".png") == 0) ||
-             (name.size() >= 4 && name.compare(name.size() - 4, 4, ".jpg") == 0) ||
-             (name.size() >= 5 && name.compare(name.size() - 5, 5, ".jpeg") == 0)) target = "viewer";
+    switch (mime_detect(path)) {
+    case FileKind::Text: case FileKind::Fb2: case FileKind::Fb2Zip: target = "reader"; break;
+    case FileKind::Png: case FileKind::Jpeg: target = "viewer"; break;
+    default: break;
+    }
     if (!target) { toast("Нет приложения для этого типа"); return false; }
     pending_file = path;
     open(target);
@@ -319,8 +428,51 @@ void App::render() {
 }
 
 void App::handle_event(XEvent &ev) {
+    static bool swallow_touch = false;
     bool lock_top = top() && !std::strcmp(top()->id(), "lock");
     const bool press_like = ev.type == ButtonPress || ev.type == KeyPress;
+    const bool pin_gate = lock_top && lock_auth::enabled() &&
+                          (ev.type == KeyPress || ev.type == KeyRelease);
+    if (pin_gate) {
+        KeySym sym = XLookupKeysym(&ev.xkey, 0);
+        if (lock_top && sym == XF86XK_PowerOff && lock_auth::enabled()) {
+            if (ev.type == KeyRelease) {
+                if (power_policy.state == PowerState::Active) {
+                    if (!power_policy.lock(now)) toast("Ошибка записи подсветки");
+                } else if (!power_policy.wake(now)) {
+                    toast("Ошибка записи подсветки");
+                }
+                open("lock");
+            }
+            return;
+        }
+        bool pin_key = (sym == XK_0 || sym == XK_1 || sym == XK_2 || sym == XK_3 ||
+                        sym == XK_4 || sym == XK_5 || sym == XK_6 || sym == XK_7 ||
+                        sym == XK_8 || sym == XK_9 || sym == XK_BackSpace ||
+                        sym == XK_Delete || sym == XK_Return || sym == XK_KP_Enter);
+        (void)pin_key;
+        return;   // the PIN pad is touch-only; no key may navigate the lock
+    }
+    const auto screen_state = power_policy.state == PowerState::Locked
+                                  ? lock_guard::ScreenState::Locked
+                                  : power_policy.state == PowerState::Dim
+                                        ? lock_guard::ScreenState::Dim
+                                        : lock_guard::ScreenState::Active;
+    if (ev.type == ButtonPress && ev.xbutton.button == Button1) {
+        swallow_touch = lock_guard::swallow_touch(screen_state, false);
+        if (swallow_touch) {
+            if (!power_policy.wake(now)) toast("Ошибка записи подсветки");
+            else dirty = true;
+        }
+    }
+    if (swallow_touch) {
+        if (ev.type == ButtonPress || ev.type == MotionNotify) return;
+        if (ev.type == ButtonRelease && ev.xbutton.button == Button1) {
+            swallow_touch = false;
+            down = false; long_fired = false; pulled = false; scrolling = false;
+            return;
+        }
+    }
     // Every real interaction is activity: taps, released touches, drags and
     // keys. Before this, only KeyPress reached power_policy.input(), so the
     // screen dimmed 10 s after the last key even while the user kept tapping.
@@ -341,8 +493,10 @@ void App::handle_event(XEvent &ev) {
             toast("Ошибка записи подсветки");
             return;
         } else {
+            // A tap or key only wakes the panel. Unlocking is a deliberate
+            // swipe (or PIN), so the lock screen cannot be dismissed by a
+            // stray touch in a pocket.
             dirty = true;
-            if (lock_top) open("home");
             return;
         }
     } else if (activity && !power_policy.input(now)) {
@@ -367,6 +521,11 @@ void App::handle_event(XEvent &ev) {
     case MotionNotify: {
         int x = ev.xmotion.x, y = ev.xmotion.y;
         if (apphost_launching()) break;   // the launch overlay owns gestures
+        if (down && lock_top) {
+            if (top() && top()->drag(x, y, x - cur_x, y - cur_y)) dirty = true;
+            cur_x = x; cur_y = y;
+            break;
+        }
         if (down && !pulled && down_x < 20 && x - down_x > 60 &&
             std::abs(y - down_y) < 50) {
             pulled = true;
@@ -404,6 +563,16 @@ void App::handle_event(XEvent &ev) {
             down = false;
             scrolling = false;
             int x = ev.xbutton.x, y = ev.xbutton.y;
+            if (top() && !std::strcmp(top()->id(), "lock") && !lock_auth::enabled()) {
+                int dx = x - down_x, dy = y - down_y;
+                if (std::abs(dx) < 14 && std::abs(dy) < 14) {
+                    if (top()->tap(x, y)) dirty = true;
+                } else {
+                    top()->gesture_end(x, y, dx, dy);
+                    dirty = true;
+                }
+                break;
+            }
             if (!long_fired && std::abs(x - down_x) < 14 && std::abs(y - down_y) < 14) {
                 if (apphost_launching()) {
                     if (ov_hit(x, y, kOvX, kOvY, kOvW, kOvH)) apphost_close();
@@ -456,11 +625,28 @@ void App::handle_event(XEvent &ev) {
             }
         }
 
+        // The lock screen owns the device. Without this guard the hardware Menu
+        // ("…") and Search keys fell through to the shell and opened the action
+        // sheet right over the lock, from where Settings could be reached.
+        // A key may only wake the panel while the lock is on top; the volume
+        // keys stay live so music can be adjusted without unlocking.
+        const bool vol_key = ks == XF86XK_AudioRaiseVolume ||
+                             ks == XF86XK_AudioLowerVolume ||
+                             ks == XF86XK_AudioMute;
+        if (lock_top && !vol_key) {
+            if (press && power_policy.state != PowerState::Active) {
+                if (!power_policy.wake(now)) toast("Ошибка записи подсветки");
+                dirty = true;
+            }
+            break;
+        }
+
         // event0 (touch panel) and event1 (keypad) both report the Home key
         static unsigned dup_at = 0;
         static int dup_sym = 0;
-        bool duplicable = ks == XK_Home || ks == XF86XK_HomePage || ks == XF86XK_Back ||
-                          ks == XF86XK_MenuKB || ks == XF86XK_PowerOff;
+        bool duplicable = ks == XK_Home || ks == XF86XK_HomePage ||
+                          ks == XF86XK_Back || ks == XF86XK_MenuKB ||
+                          ks == XF86XK_PowerOff;
         if (press && duplicable && dup_sym == (int)ks && now - dup_at < 120)
             break;
         if (press && duplicable) { dup_at = now; dup_sym = (int)ks; }
@@ -482,7 +668,22 @@ void App::handle_event(XEvent &ev) {
             bool fired_tick = key_long_fired;
             key_long_fired = false;
             key_time = 0;
-            if (lock_top && lock_auth::enabled()) break;   // the PIN screen owns it
+            if (sym == XF86XK_PowerOff && lock_top && lock_auth::enabled()) {
+                if (power_policy.state != PowerState::Active && !power_policy.wake(now))
+                    toast("Ошибка записи подсветки");
+                open("lock");
+                break;
+            }
+            if (sym == XF86XK_PowerOff && power_policy.state == PowerState::Locked) {
+                if (power_policy.wake(now)) open("lock");
+                else toast("Ошибка записи подсветки");
+                break;
+            }
+            if (lock_top) {
+                // On the lock screen a key may wake the panel, never navigate.
+                if (power_policy.state != PowerState::Active) power_policy.wake(now);
+                break;
+            }
             if (fired_tick) break;                         // tick already ran it
             if (hold >= 650) {                             // a hold the loop missed
                 key_long_action(sym);
@@ -495,7 +696,7 @@ void App::handle_event(XEvent &ev) {
                 if (apphost_active()) apphost_suspend();
                 if (power_policy.state == PowerState::Locked) {
                     power_policy.wake(now);
-                    open(lock_auth::enabled() ? "lock" : "home");
+                    open("lock");
                 } else if (power_policy.lock(now)) {
                     open("lock");
                 } else {
@@ -579,7 +780,7 @@ void App::handle_event(XEvent &ev) {
                     }
                     m.setvol(v);
                     char b[32];
-                    std::snprintf(b, sizeof(b), "VOL %d%%", v);
+                    std::snprintf(b, sizeof(b), "Громкость %d%%", v);
                     toast(b, 1200);
                 }
                 break;
@@ -609,6 +810,7 @@ void App::handle_event(XEvent &ev) {
 }
 
 void App::key_long_action(int sym) {
+    if (top() && !std::strcmp(top()->id(), "lock")) return;
     if (sym == XF86XK_PowerOff) {
         if (apphost_active()) apphost_suspend();
         open("power");
@@ -632,13 +834,22 @@ void App::run() {
         }
         now = ms_now();
         apphost_tick(now);
+        player_sleep_tick(now);
         int unread_before = notify_unread();
         notify_tick(now);
         if (notify_unread() != unread_before) dirty = true;
         if (power_policy.tick(now)) {
-            if (power_policy.state == PowerState::Locked) open("lock");
+            if (power_policy.state == PowerState::Locked) {
+                // Same as the Power key: an app window must not stay above the
+                // lock (unmapping also returns focus to the shell).
+                if (apphost_active()) apphost_suspend();
+                open("lock");
+            }
             dirty = true;
         }
+        battery_tick();
+        jack_tick(now);
+        lock_grab_tick(now);
 
         if (down && !long_fired && now - down_at >= 650) {
             long_fired = true;
@@ -650,10 +861,9 @@ void App::run() {
                 FILE *f = std::fopen("/tmp/keys.log", "a");
                 if (f) { std::fprintf(f, "%u long sym=%d\n", now, key_sym); std::fclose(f); }
             }
-            bool pin_screen = top() && !std::strcmp(top()->id(), "lock") &&
-                              lock_auth::enabled();
-            if (pin_screen) {
-                // A held key must not put the tasks screen over the PIN pad.
+            bool lock_screen = top() && !std::strcmp(top()->id(), "lock");
+            if (lock_screen) {
+                // A held key must not put the tasks screen over the lock.
                 key_sym = 0;
                 key_long_fired = false;
             } else {
@@ -682,5 +892,10 @@ void App::run() {
         tv.tv_sec = 0;
         tv.tv_usec = 100000;
         select(fd + 1, &fs, nullptr, nullptr, &tv);
+    }
+    if (lock_grab_active) {
+        XUngrabPointer(dpy, CurrentTime);
+        XUngrabKeyboard(dpy, CurrentTime);
+        lock_grab_active = false;
     }
 }

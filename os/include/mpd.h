@@ -37,6 +37,8 @@ struct MpdStatus {
     int bitrate = 0;         // kbit/s
     std::string audio;       // e.g. "44100:16:2"
     std::string error;       // MPD status error ("Failed to decode ...")
+    std::string replay_gain_mode;
+    int updating_db = -1;    // >0 while MPD scans the music directory
 };
 
 struct MpdSong {
@@ -58,9 +60,10 @@ struct CoverImage {
     bool ok() const {
         return w > 0 && h > 0 && px.size() == (size_t)w * (size_t)h;
     }
-    // Copy into a raw RGB565 surface (Canvas::px, stride Canvas::w).
-    // Pure memory copy: safe to call from draw().
-    void blit(uint16_t *dst, int dstw, int x, int y, int size) const;
+    // Copy into a raw RGB565 surface (Canvas::px, stride Canvas::w, height
+    // Canvas::h). Clips to the surface, so a partially visible row cannot write
+    // past the pixel buffer. Pure memory copy: safe to call from draw().
+    void blit(uint16_t *dst, int dstw, int dsth, int x, int y, int size) const;
 };
 
 // Cover identity. Albums group by (AlbumArtist || Artist, Album); without an
@@ -76,6 +79,13 @@ struct LibraryAlbum {
     std::vector<std::string> tracks;       // playable order, exact uris
     int duration = 0;                      // seconds, sum of tracks
 };
+
+struct MpdStoredPlaylist { std::string name; int tracks = -1; };
+bool mpd_valid_playlist_name(const std::string &name);
+std::vector<MpdStoredPlaylist> mpd_parse_playlists(const std::vector<std::string> &lines);
+int mpd_count_playlist_tracks(const std::vector<std::string> &lines);
+// Per-playlist track counts from one `command_list` reply (blocks split by list_OK).
+std::vector<int> mpd_split_playlist_counts(const std::vector<std::string> &lines);
 
 // Library index state; screens show honest text for each.
 enum { LIB_IDLE = 0, LIB_LOADING, LIB_READY, LIB_ERROR };
@@ -102,12 +112,17 @@ public:
     const MpdSong &song() const { return song_; }
     const std::vector<MpdSong> &queue() const { return queue_; }
     const std::vector<MpdSong> &playlist_songs() const { return pl_songs_; }
+    const std::vector<MpdSong> &search_results() const { return search_songs_; }
+    const std::string &search_query() const { return search_query_; }
+    bool search_loading() const { return search_loading_; }
+    const std::string &search_error() const { return search_error_; }
     double elapsed(unsigned now) const;
 
     // All commands below are queued and sent from tick().
     void play(int pos = -1);
     void pause(bool on);
     void toggle();
+    void stop();
     void next();
     void previous();
     void seek(double seconds);
@@ -119,6 +134,19 @@ public:
     void load(const std::string &name);
     void save(const std::string &name);
     void list_playlist(const std::string &name);
+    void list_playlists();
+    void remove_playlist(const std::string &name);
+    const std::vector<MpdStoredPlaylist> &stored_playlists() const { return stored_playlists_; }
+    bool playlists_loading() const { return playlists_loading_; }
+    bool playlists_dirty() const { return playlists_dirty_; }
+    void playlists_refresh();
+    const std::string &playlist_error() const { return playlist_error_; }
+    void clear_playlist_error() { playlist_error_.clear(); }
+    void favorites_refresh();
+    bool favorite_current() const;
+    void toggle_favorite();
+    const std::string &favorites_error() const { return favorites_error_; }
+    bool favorites_busy() const { return fav_busy_; }
 
     // ------------------------------------------------------------- covers
     //
@@ -145,13 +173,21 @@ public:
     void library_check();
     void play_album(int index);     // clear + add all tracks + play
     void play_all();                // clear + every indexed track + play
+    void search_tracks(const std::string &q);
+    void clear_search();
+    void play_uri(const std::string &uri);
+    void queue_next(const std::string &uri);
+    void queue_add(const std::string &uri);
+    void replay_gain(const std::string &mode);
+    const std::string &replay_gain_mode() const { return replay_gain_mode_; }
 
 private:
-    enum Kind { KIND_SIMPLE, KIND_QUEUE, KIND_PLAYLIST };
+    enum Kind { KIND_SIMPLE, KIND_QUEUE, KIND_PLAYLIST, KIND_PLAYLISTS, KIND_SEARCH, KIND_FAVORITES, KIND_FAVORITE_CHANGE };
 
     struct Pending {
         std::string line;
         Kind kind;
+        std::string query;
     };
 
     struct CoverWant {
@@ -230,6 +266,20 @@ private:
     MpdSong song_;
     std::vector<MpdSong> queue_;
     std::vector<MpdSong> pl_songs_;
+    std::vector<MpdSong> fav_songs_;
+    std::string favorites_error_;
+    bool fav_refresh_needed_ = false, fav_refresh_sent_ = false, fav_busy_ = false;
+    unsigned fav_refresh_at_ = 0;
+    int fav_songid_ = -2;
+    std::vector<MpdStoredPlaylist> stored_playlists_;
+    std::vector<MpdSong> search_songs_;
+    bool search_loading_ = false;
+    std::string search_error_;
+    std::string search_query_;
+    bool playlists_loading_ = false, playlists_dirty_ = true;
+    bool playlist_counts_tried_ = false;
+    std::string playlist_error_;
+    bool fetch_playlist_counts();
 
     // idle
     int idle_fd_ = -1;
@@ -254,6 +304,8 @@ private:
     bool lib_started_ = false;
     bool lib_need_stats_ = true;
     bool lib_need_list_ = false;
+    bool lib_need_update_ = false; // MPD `update` sent, waiting for a new db_update
+    unsigned lib_update_at_ = 0;   // when `update` was requested (timeout guard)
     unsigned lib_check_ = 0;      // last db_update seen from MPD
     unsigned lib_cache_ver_ = 0;  // db_update stored in the cache file
     int lib_state_ = LIB_IDLE;
@@ -270,6 +322,8 @@ private:
     bool state_dirty_ = false;
     unsigned state_saved_ = 0;
     std::string last_uri_;
+    std::string replay_gain_mode_;
+    bool replay_gain_seen_ = false;
 };
 
 // Shared singleton: one connection for player, queue, info and library.

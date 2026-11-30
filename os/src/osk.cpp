@@ -22,7 +22,7 @@
 namespace {
 
 const int W = 480, H = 288;
-const int M = 8, GAP = 4, RH = 64;
+const int M = 4, GAP = 2, RH = 64;
 const int TOP = 512;
 
 enum { A_CHAR = 0, A_SHIFT, A_LAYER, A_FN, A_LANG, A_SPACE, A_DEL, A_ENTER,
@@ -487,7 +487,7 @@ bool osk_event(XEvent &ev) {
     if (ev.type == ButtonRelease) {
         int x = ev.xbutton.x, y = ev.xbutton.y;
         for (const Key &k : keys)
-            // Expand only the hit rectangle into half of each 4 px gutter;
+            // Expand only the hit rectangle into half of each gutter;
             // adjacent rectangles meet at a shared boundary without overlap.
             if (x >= k.x - GAP / 2 && x < k.x + k.w + (GAP - GAP / 2) &&
                 y >= k.y && y < k.y + k.h) {

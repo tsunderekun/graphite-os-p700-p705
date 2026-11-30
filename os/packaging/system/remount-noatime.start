@@ -1,0 +1,19 @@
+#!/bin/sh
+# Apply noatime to / at boot.
+#
+# On postmarketOS the initramfs mounts the rootfs itself
+# (pmos_root_uuid=... in the kernel cmdline), so OpenRC's localmount never
+# remounts / from /etc/fstab and a noatime option in fstab alone does nothing.
+# A remount changes mount flags only: nothing is unmounted, the fs stays rw.
+#
+# Install as /etc/local.d/remount-noatime.start (mode 0755).
+# local.d runs in the boot runlevel before zz-mode.start starts X.
+
+if grep -q ' / ext4 [^ ]*noatime' /proc/mounts; then
+	exit 0
+fi
+
+mount -o remount,rw,noatime / 2>/dev/null || \
+	echo "remount-noatime: remount of / failed" >&2
+
+exit 0
