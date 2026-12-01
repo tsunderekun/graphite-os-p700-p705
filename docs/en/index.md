@@ -2,7 +2,7 @@
 
 # Documentation — technical plans
 
-Snapshot, 30 Nov 2026: **release 0.1.0** is built and tested on the P705
+Snapshot, 1 Dec 2026: **release 0.2.1** is built and tested on the P705
 (`u0`). Install and rollback: [release.md](release.md) and
 [rollback.md](rollback.md). The other pages are engineering plans and studies;
 some screens are host-tested only, and each page states its verification
@@ -16,7 +16,7 @@ English versions live in `docs/en/`; key status information is kept in sync.
 
 | file | subject |
 |---|---|
-| [release.md](release.md) | release 0.1.0: recovery ZIP install, first boot, limitations |
+| [release.md](release.md) | release 0.2.1: recovery ZIP install, first boot, limitations |
 | [rollback.md](rollback.md) | rollback: raw p9/p20 backup and a restore ZIP with SHA-256 checks |
 | [architecture.md](architecture.md) | shell architecture: X session, windows, screens, keyboard, external applications |
 | [install.md](install.md) | installing postmarketOS: kernel, boot image, p9/p20, first boot, recovery |

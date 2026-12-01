@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Quoted App
+Exec="/opt/My App/start.sh" --file=%f --title="My App" %i
+Icon=quoted
+NoDisplay=false

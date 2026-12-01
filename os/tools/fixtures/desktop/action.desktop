@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Real Name
+Exec=realapp %U
+Icon=realapp
+MimeType=text/x-real;
+
+[Desktop Action new]
+Name=Action Name
+Exec=otherarg %u

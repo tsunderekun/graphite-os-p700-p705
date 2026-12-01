@@ -87,6 +87,16 @@ else
 fi
 
 echo "== session =="
+if rc-service session status >/dev/null 2>&1; then
+	ok "session service" "$(rc-service session status 2>&1 | head -n 1 | sed 's/^[[:space:]]*//')"
+else
+	warn "session service" "not started (image without /etc/init.d/session?)"
+fi
+if rc-status -a 2>/dev/null | grep -Eq '[[:space:]]local[[:space:]]+\[.*starting'; then
+	bad "local service" "still starting — old /etc/local.d/zz-mode.start with exec?"
+else
+	ok "local service" "not stuck in starting"
+fi
 if [ -S /tmp/.X11-unix/X0 ]; then
 	ok "X socket" "/tmp/.X11-unix/X0"
 else

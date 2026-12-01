@@ -1,4 +1,4 @@
-p = r'.\shell\metro.js'
+p = r'D:\lg-test\shell\metro.js'
 s = open(p, encoding='utf-8').read()
 
 add = r'''

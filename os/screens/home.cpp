@@ -6,6 +6,8 @@
 #include "mpd.h"
 #include "pins.h"
 #include "apphost.h"
+#include "catalog.h"
+#include "format.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -17,8 +19,9 @@
 #include <unistd.h>
 #include <vector>
 
-// Defined in screens/apps.cpp: the real number of entries in the app list.
-int gapps_count();
+// Display label for an accent id, from the accent table in src/theme.cpp (same
+// ids theme_set() accepts). Declared here because graphite.h is shared.
+const char *accent_label(const char *id);
 
 namespace {
 
@@ -75,7 +78,7 @@ std::string proc_text() {
     while ((e = readdir(d)) != nullptr)
         if (numeric_name(e->d_name)) n++;
     closedir(d);
-    return std::to_string(n) + " процессов";
+    return ru_count(n, "процесс", "процесса", "процессов");
 }
 
 // -1 when the directory cannot be read.
@@ -120,14 +123,12 @@ std::string notes_text() {
     return std::to_string(total) + " " + word;
 }
 
-const char *accent_label() {
+// Label comes from the accent table in src/theme.cpp; an unknown or retired
+// value falls back to the default accent.
+std::string accent_text() {
     const std::string a = cfg.get("accent", "");
-    if (a.empty() || a == "turquoise") return "Бирюза";
-    if (a == "amber") return "Янтарь";
-    if (a == "blue") return "Синий";
-    if (a == "green") return "Зелёный";
-    if (a == "red") return "Красный";
-    return "Бирюза";
+    const char *nm = a.empty() ? "" : accent_label(a.c_str());
+    return (nm && *nm) ? nm : "Бирюза";
 }
 
 std::string base_name(const std::string &path) {
@@ -153,32 +154,30 @@ std::string fmt_time(double seconds) {
     return b;
 }
 
-struct AppDef {
-    const char *id;
-    const char *icon;
-    const char *name;
-    const char *meta;   // static fallback; counters are computed in refresh_meta()
-};
+// The launcher's pseudo-entry for this screen set: "apps" is not listed in the
+// catalog (opening the list from itself would be odd), but old pin files may
+// still point at it.
+const AppEntry &apps_tile() {
+    static const AppEntry e = {"apps", "Приложения", "", "grid", ""};
+    return e;
+}
 
-// Only screens that exist in this shell. Unknown ids from older pin files are
-// skipped by find().
-static const AppDef kApps[] = {
-    {"player", "music", "Музыка", "плеер"},
-    {"files", "folder", "Файлы", ""},
-    {"terminal", "terminal", "Терминал", ""},
-    {"set-root", "sliders", "Настройки", ""},
-    {"notes", "note", "Заметки", ""},
-    {"reader", "note", "Читалка", "TXT · книги"},
-    {"viewer", "grid", "Фотографии", "PNG · JPEG"},
-    {"clock", "clock", "Часы", "время · таймер"},
-    {"apps", "grid", "Приложения", ""},
-    {"browser", "globe", "Браузер", "dillo · офлайн"},
-};
+// Tile source: built-in screens and .desktop pins both come from the shared
+// catalog (screens/apps.cpp), so a pinned dillo shows up here as well.
+const AppEntry *tile_entry(const std::string &id) {
+    if (id == "apps") return &apps_tile();
+    return app_entry(id);
+}
 
-static const AppDef *find(const std::string &id) {
-    for (const AppDef &a : kApps)
-        if (id == a.id) return &a;
-    return nullptr;
+// First word of a launch line without its path: "dillo" for "/usr/bin/dillo -x".
+std::string command_base(const std::string &cmd) {
+    std::string s = cmd;
+    if (s.compare(0, 9, "xterm -e ") == 0) s = s.substr(9);
+    size_t sp = s.find(' ');
+    if (sp != std::string::npos) s = s.substr(0, sp);
+    size_t slash = s.find_last_of('/');
+    if (slash != std::string::npos) s = s.substr(slash + 1);
+    return s;
 }
 
 // The tile geometry is shared by draw() and tap().
@@ -215,7 +214,7 @@ struct Home : ScreenView {
         if (id == "notes") return meta_notes_;
         if (id == "set-root") return meta_settings_;
         if (id == "apps") return meta_apps_;
-        if (const AppDef *a = find(id)) return a->meta;
+        if (const AppEntry *a = tile_entry(id)) return a->meta;
         return "";
     }
 
@@ -257,8 +256,8 @@ struct Home : ScreenView {
         meta_files_ = free_text();
         meta_term_ = proc_text();
         meta_notes_ = notes_text();
-        meta_settings_ = std::string(theme.name) + " · " + accent_label();
-        meta_apps_ = std::to_string(gapps_count()) + " приложений";
+        meta_settings_ = std::string(theme.name) + " · " + accent_text();
+        meta_apps_ = std::to_string(app_catalog_count()) + " приложений";
     }
 
     void on_show() override {
@@ -282,6 +281,17 @@ struct Home : ScreenView {
         }
     }
 
+    // Same geometry and colors as ui_tile(), with the letter-badge fallback for
+    // .desktop apps whose icon name is not in the glyph table.
+    void draw_tile(Gfx &g, const AppEntry &a, int x, int y, int w, int h) {
+        g.rect(x, y, w, h, theme.surf);
+        app_icon(g, a, x + 16, y + 16, 34, theme.fg);
+        g.text(x + 16, y + h - 52, g.fit(a.name, 16, w - 32), 16, theme.fg, TF_BOLD);
+        const std::string meta = meta_for(a.id);
+        if (!meta.empty())
+            g.text(x + 16, y + h - 28, g.fit(meta, 12, w - 32), 12, theme.dim);
+    }
+
     void draw(Gfx &g) override {
         ui_bg(g);
         cells.clear();
@@ -299,12 +309,14 @@ struct Home : ScreenView {
             top = kTop;
         }
 
-        // pinned apps, two per row; a lone tile in the last row is wide
-        std::vector<const AppDef *> apps;
+        // Pinned apps, two per row; a lone tile in the last row is wide. The
+        // store enforces the same limit (gpins::kMaxTiles), so this break only
+        // clips a legacy pins file — the editor marks those extras (P2-05).
+        std::vector<const AppEntry *> apps;
         for (const std::string &pid : gpins::list()) {
             if (pid == "player") continue;
-            if (const AppDef *a = find(pid)) apps.push_back(a);
-            if (apps.size() >= 6) break;
+            if (const AppEntry *a = tile_entry(pid)) apps.push_back(a);
+            if ((int)apps.size() >= gpins::kMaxTiles) break;
         }
 
         int x0 = 24, y0 = top, tw = kTileW, th = kTileH, row = 0;
@@ -312,13 +324,10 @@ struct Home : ScreenView {
             int y = y0 + row * (th + kGap);
             bool wide = (i + 1 == apps.size());
             int w = wide ? 432 : tw;
-            ui_tile(g, x0, y, w, th, apps[i]->icon, apps[i]->name,
-                    meta_for(apps[i]->id).c_str(), false);
+            draw_tile(g, *apps[i], x0, y, w, th);
             cells.push_back({x0, y, w, th, apps[i]->id});
             if (!wide) {
-                ui_tile(g, x0 + tw + kGap, y, tw, th, apps[i + 1]->icon,
-                        apps[i + 1]->name, meta_for(apps[i + 1]->id).c_str(),
-                        false);
+                draw_tile(g, *apps[i + 1], x0 + tw + kGap, y, tw, th);
                 cells.push_back({x0 + tw + kGap, y, tw, th, apps[i + 1]->id});
             }
             row++;
@@ -329,7 +338,7 @@ struct Home : ScreenView {
             g.text(240, y0 + 62, "+", 34, theme.accent, TF_CENTER | TF_LIGHT);
             g.text(240, y0 + 112, "Добавить плитку", 12, theme.dim, TF_CENTER);
             cells.push_back({x0, y0, 432, th, "edit"});
-        } else if (apps.size() < 6 && apps.size() % 2 == 0) {
+        } else if ((int)apps.size() < gpins::kMaxTiles && apps.size() % 2 == 0) {
             int y = y0 + row * (th + kGap);
             if (y + th <= 776) {
                 g.rect(x0, y, 432, th, theme.surf);
@@ -369,7 +378,22 @@ struct Home : ScreenView {
                     apphost_resume();
                     return true;
                 }
-                app.open(c.id.c_str());
+                const AppEntry *a = tile_entry(c.id);
+                if (!a) return true;
+                if (!a->exec.empty()) {
+                    // Same .desktop app already hosted: bring it back instead of
+                    // starting a second copy in the other slot.
+                    const char *run = apphost_command();
+                    if (apphost_active() && run && *run &&
+                        command_base(run) == command_base(a->exec)) {
+                        apphost_resume();
+                        return true;
+                    }
+                    if (!app_launch(*a))
+                        app.toast("Не удалось запустить");
+                    return true;
+                }
+                app.open(a->id.c_str());
                 return true;
             }
         if (hit(x, y, 408, 744, 72, 56)) {

@@ -1,6 +1,7 @@
 // Shade — quick settings over the home screen. Only real controls: Wi-Fi is
 // toggled through ip(8), sound through MPD, brightness through sysfs; the
-// notification cards show the MPD track and the actual wlan0 link.
+// airplane tile blocks the WLAN/BT rfkill nodes and stops the Wi-Fi service,
+// and the notification cards show the MPD track and the actual wlan0 link.
 #include "graphite.h"
 #include "mpd.h"
 #include "notify.h"
@@ -10,9 +11,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
 #include <glob.h>
+#include <signal.h>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
@@ -20,11 +24,12 @@
 
 namespace {
 
-const int TX0 = 24, TY = 74, TW = 102, TH = 84, TGAP = 8;
+const int TX0 = 24, TY = 74, TW = 80, TH = 84, TGAP = 8;
 const int SLX = 24, SLW = 432;
 const int VOL_Y = 168, BRI_Y = 216;       // slider label y (track at +26)
 const int CARD_Y = 270, CARD_H = 64, CARD_GAP = 8;
 const int NOTICE_Y = 306, NOTICE_H = 44, NOTICE_STEP = 48, NOTICE_MAX = 3;
+const int TILES = 4;
 
 bool hit(int x, int y, int rx, int ry, int rw, int rh) {
     return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
@@ -142,16 +147,129 @@ std::string read_ip() {
 }
 
 struct NetInfo {
-    bool iface = false;
+    bool iface = false;      // the wlan0 device node exists
+    bool up = false;         // operstate says up, or the interface holds an address
     std::string ssid, ip;
 };
 
+const char *net_root() {
+    const char *e = std::getenv("GRAPHITE_NET_DIR");   // host preview/tests
+    return (e && *e) ? e : "/sys/class/net";
+}
+
+std::string read_operstate() {
+    FILE *f = std::fopen((std::string(net_root()) + "/wlan0/operstate").c_str(), "rb");
+    if (!f) return std::string();
+    char b[32] = {0};
+    std::string s;
+    if (std::fgets(b, sizeof(b), f)) s = trim(b);
+    std::fclose(f);
+    return s;
+}
+
 NetInfo read_net() {
     NetInfo n;
-    n.iface = access("/sys/class/net/wlan0", F_OK) == 0;
+    n.iface = access((std::string(net_root()) + "/wlan0").c_str(), F_OK) == 0;
     n.ssid = read_ssid();
     n.ip = read_ip();
+    // "unknown" is what several drivers report for an up interface without
+    // carrier detection; an address is the stronger fact.
+    n.up = n.iface && (read_operstate() == "up" || !n.ip.empty());
     return n;
+}
+
+// ---------------------------------------------------------------- rfkill
+
+const char *rfkill_root() {
+    const char *e = std::getenv("GRAPHITE_RFKILL_DIR");   // host preview/tests
+    return (e && *e) ? e : "/sys/class/rfkill";
+}
+
+std::string read_line(const std::string &path) {
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f) return std::string();
+    char b[128] = {0};
+    std::string s;
+    if (std::fgets(b, sizeof(b), f)) s = trim(b);
+    std::fclose(f);
+    return s;
+}
+
+bool iface_present() { return access((std::string(net_root()) + "/wlan0").c_str(), F_OK) == 0; }
+
+bool iface_is_up() {
+    std::string f = read_line(std::string(net_root()) + "/wlan0/flags");
+    if (f.empty()) return false;
+    return ((unsigned)std::strtoul(f.c_str(), nullptr, 0) & 1u) != 0;
+}
+
+// Airplane mode owns two radios: the Wi-Fi phy (cfg80211 rfkill "phy0") and
+// the Bluetooth power node ("bt_power"). Both are read from sysfs, so the
+// tile shows what the kernel allows, not what the settings file hopes for.
+struct Rfkill {
+    bool wifi_node = false;
+    bool wifi_soft = false;
+    int wifi_idx = -1;
+    bool bt_node = false;
+    bool bt_soft = false;
+    int bt_idx = -1;
+};
+
+Rfkill read_rfkill() {
+    Rfkill r;
+    const std::string root = rfkill_root();
+    DIR *d = ::opendir(root.c_str());
+    if (!d) return r;
+    while (struct dirent *e = ::readdir(d)) {
+        if (std::strncmp(e->d_name, "rfkill", 6) != 0 || e->d_name[6] == '\0')
+            continue;
+        int idx = std::atoi(e->d_name + 6);
+        if (idx < 0) continue;
+        const std::string base = root + "/" + e->d_name;
+        const std::string type = read_line(base + "/type");
+        const std::string name = read_line(base + "/name");
+        bool soft = read_line(base + "/soft") == "1";
+        if (!r.wifi_node && (type == "wlan" || name.rfind("phy", 0) == 0)) {
+            r.wifi_node = true;
+            r.wifi_soft = soft;
+            r.wifi_idx = idx;
+        } else if (!r.bt_node && (name == "bt_power" || type == "bluetooth")) {
+            r.bt_node = true;
+            r.bt_soft = soft;
+            r.bt_idx = idx;
+        }
+    }
+    ::closedir(d);
+    return r;
+}
+
+bool rfkill_write(int idx, bool block) {
+    if (idx < 0) return false;
+    const std::string p = std::string(rfkill_root()) + "/rfkill" +
+                          std::to_string(idx) + "/soft";
+    int fd = ::open(p.c_str(), O_WRONLY);
+    if (fd < 0) return false;
+    const char c = block ? '1' : '0';
+    ssize_t n = ::write(fd, &c, 1);
+    ::close(fd);
+    return n == 1;
+}
+
+// rfkill(8) matches device indices and type keywords, not the "phy0" name on
+// every version, so the numeric index is used when a direct write fails.
+void rfkill_cli(int idx, bool block) {
+    if (idx < 0) return;
+    std::string cmd = std::string("rfkill ") + (block ? "block " : "unblock ") +
+                      std::to_string(idx) + " 2>/dev/null";
+    int rc = std::system(cmd.c_str());
+    (void)rc;
+}
+
+std::string wifi_service_cmd(const char *action) {
+    if (access("/etc/init.d/wifi", F_OK) != 0) return std::string();
+    const char *rc = access("/sbin/rc-service", X_OK) == 0 ? "/sbin/rc-service"
+                                                          : "rc-service";
+    return std::string("exec ") + rc + " wifi " + action;
 }
 
 // ---------------------------------------------------------------- screen
@@ -169,6 +287,15 @@ struct Shade : ScreenView {
     int drag_dy = 0;
     NetInfo net;
     MpdClient *mpd = nullptr;
+    Rfkill rf;
+    bool air = false;             // Wi-Fi rfkill soft blocked (reality)
+    unsigned air_at = 0;
+    bool air_armed = false;       // "ещё тап" confirmation for turning it on
+    pid_t act_pid = -1;           // rc-service wifi stop/start in flight
+    int act_kind = 0;             // 1 = airplane on, 2 = airplane off
+    unsigned act_at = 0;
+
+    bool transient() const override { return true; }
 
     Shade() {
         wifi = wifi_pref_on();
@@ -203,6 +330,8 @@ struct Shade : ScreenView {
         wifi = wifi_pref_on();
         net = read_net();
         net_at = app.now ? app.now : 1;
+        refresh_air(app.now);
+        air_armed = false;
         int v = mpd->status().volume;
         if (v >= 0) vol = v;
         bright = read_brightness();
@@ -230,6 +359,9 @@ struct Shade : ScreenView {
             net_at = now ? now : 1;
         }
 
+        if (air_at == 0 || now - air_at >= 2000) refresh_air(now);
+        poll_action(now);
+
         if (bright_pending && now - bright_at >= 400) {
             write_brightness(bright);
             save_key("brightness", std::to_string(bright).c_str());
@@ -244,7 +376,9 @@ struct Shade : ScreenView {
 
     bool has_track() const { return mpd->connected() && mpd->has_song(); }
     bool has_wifi_card() const {
-        return wifi && (net.iface || !net.ssid.empty() || !net.ip.empty());
+        // Without the device node there is no link to describe, even when a
+        // saved SSID is still readable from the config files.
+        return wifi && !air && net.iface && (!net.ssid.empty() || !net.ip.empty());
     }
 
     int shown_notifications(int count) const {
@@ -259,9 +393,165 @@ struct Shade : ScreenView {
 
     // ------------------------------------------------------------ actions
 
+    void refresh_air(unsigned now) {
+        rf = read_rfkill();
+        air = rf.wifi_node && rf.wifi_soft;
+        air_at = now ? now : 1;
+    }
+
+    // A persisted airplane mode wins over a stray `rfkill unblock all` (the
+    // OpenRC rfkill service runs before wifi in boot, but an unblock after it
+    // must not silently cancel the mode). Called when the shade opens only,
+    // so a deliberate manual unblock is not fought while the panel is open.
+    void enforce_airplane() {
+        if (cfg.get("airplane", "0") != "1") return;
+        if (!rf.wifi_node || rf.wifi_soft) return;
+        if (!rfkill_write(rf.wifi_idx, true)) rfkill_cli(rf.wifi_idx, true);
+        if (rf.bt_node && !rf.bt_soft)
+            if (!rfkill_write(rf.bt_idx, true)) rfkill_cli(rf.bt_idx, true);
+        if (iface_present()) {
+            int rc = std::system("ip link set wlan0 down 2>/dev/null");
+            (void)rc;
+        }
+        refresh_air(app.now);
+    }
+
+    bool radio_apply(bool block) {
+        bool any = false;
+        if (rf.wifi_node) {
+            any = true;
+            if (!rfkill_write(rf.wifi_idx, block)) rfkill_cli(rf.wifi_idx, block);
+        }
+        if (rf.bt_node) {
+            any = true;
+            if (!rfkill_write(rf.bt_idx, block)) rfkill_cli(rf.bt_idx, block);
+        }
+        return any;
+    }
+
+    bool spawn_action(const std::string &cmd, int kind, unsigned now) {
+        pid_t p = fork();
+        if (p == 0) {
+            execl("/bin/sh", "sh", "-c", cmd.c_str(), (char *)nullptr);
+            _exit(127);
+        }
+        if (p < 0) return false;
+        act_pid = p;
+        act_kind = kind;
+        act_at = now ? now : 1;
+        return true;
+    }
+
+    void finish_airplane(int kind, bool ok) {
+        refresh_air(app.now);
+        save_key("airplane", air ? "1" : "0");
+        if (kind == 1) {
+            if (air)
+                app.toast("Режим полёта включён · Wi-Fi и BT выключены");
+            else
+                app.toast("Режим полёта: не удалось заблокировать радио");
+        } else {
+            if (air)
+                app.toast("Режим полёта: радио осталось заблокировано");
+            else if (!ok)
+                app.toast("Режим полёта выключен · Wi-Fi не запустился");
+            else if (iface_is_up())
+                app.toast("Режим полёта выключен · Wi-Fi включён");
+            else
+                app.toast("Режим полёта выключен · Wi-Fi поднимается");
+        }
+        net_at = 0;
+        app.invalidate();
+    }
+
+    void poll_action(unsigned now) {
+        if (act_pid <= 0) return;
+        int st = 0;
+        pid_t r = waitpid(act_pid, &st, WNOHANG);
+        bool done = false, ok = false;
+        if (r == act_pid) {
+            done = true;
+            ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        } else if (r < 0) {
+            done = true;                  // already reaped elsewhere
+        } else if (now > act_at && now - act_at >= 50000) {
+            kill(act_pid, SIGKILL);
+            waitpid(act_pid, &st, 0);
+            done = true;
+        }
+        if (!done) return;
+        int kind = act_kind;
+        act_pid = -1;
+        act_kind = 0;
+        finish_airplane(kind, ok);
+    }
+
+    void airplane_on() {
+        // Settings first: /etc/init.d/wifi and the supervisor read them, and a
+        // reboot must come back in airplane mode.
+        save_key("airplane", "1");
+        save_key("wifi", "0");
+        wifi = false;
+        radio_apply(true);
+        if (iface_present()) {
+            int rc = std::system("ip link set wlan0 down 2>/dev/null");
+            (void)rc;
+        }
+        refresh_air(app.now);
+        const std::string cmd = wifi_service_cmd("stop");
+        if (cmd.empty()) { finish_airplane(1, true); return; }
+        if (!spawn_action(cmd, 1, app.now)) finish_airplane(1, false);
+    }
+
+    void airplane_off() {
+        save_key("airplane", "0");
+        save_key("wifi", "1");
+        wifi = true;
+        radio_apply(false);
+        refresh_air(app.now);
+        const std::string cmd = wifi_service_cmd("start");
+        if (cmd.empty()) {
+            if (iface_present()) {
+                int rc = std::system("ip link set wlan0 up 2>/dev/null");
+                (void)rc;
+            }
+            finish_airplane(2, true);
+            return;
+        }
+        if (!spawn_action(cmd, 2, app.now)) finish_airplane(2, false);
+    }
+
+    void toggle_airplane() {
+        if (act_pid > 0) {
+            app.toast("Режим полёта: операция уже идёт");
+            return;
+        }
+        refresh_air(app.now);
+        if (!rf.wifi_node) {
+            app.toast("Режим полёта: узел rfkill для Wi-Fi не найден");
+            return;
+        }
+        if (!air) {
+            if (!air_armed) {
+                air_armed = true;
+                app.toast("Ещё тап — режим полёта (Wi-Fi отключится)");
+                return;
+            }
+            air_armed = false;
+            airplane_on();
+        } else {
+            air_armed = false;
+            airplane_off();
+        }
+    }
+
     void toggle_wifi() {
+        if (air) {
+            app.toast("Режим полёта включён · сначала выключите его");
+            return;
+        }
         bool want = !wifi;
-        if (access("/sys/class/net/wlan0", F_OK) != 0) {
+        if (!iface_present()) {
             app.toast("Wi-Fi: адаптер wlan0 не найден");
             return;
         }
@@ -323,13 +613,25 @@ struct Shade : ScreenView {
 
     // ------------------------------------------------------------ drawing
 
-    void draw_tile(Gfx &g, int i, const char *icn, const char *label, bool on) {
+    // Quick tile. `on` is the fact that fills the tile, `usable` false means
+    // the hardware is absent (dim frame, no action pretence), `intent` paints
+    // the icon in the accent colour when the saved setting is on but the link
+    // is not, and `sub` carries the state in words.
+    void draw_tile(Gfx &g, int i, const char *icn, const char *label, bool on,
+                   bool usable = true, const char *sub = nullptr,
+                   bool intent = false) {
         int x = tx(i);
         g.rect(x, TY, TW, TH, on ? theme.accent : theme.surf);
-        icon(g, icn, x + TW / 2 - 13, TY + 16, 26,
-             on ? theme.onacc : theme.fg);
-        g.text(x + TW / 2, TY + 58, label, 12,
-               on ? theme.onacc : theme.dim, TF_CENTER);
+        if (!usable) g.frame(x, TY, TW, TH, theme.line2);
+        uint16_t ic = !usable ? theme.line2
+                    : on ? theme.onacc : intent ? theme.accent : theme.fg;
+        icon(g, icn, x + TW / 2 - 13, TY + 16, 26, ic);
+        // A tile with a state caption lifts its name to make room for it.
+        g.text(x + TW / 2, TY + (sub && *sub ? 46 : 58), label, 11,
+               !usable ? theme.dim : on ? theme.onacc : theme.dim, TF_CENTER);
+        if (sub && *sub)
+            g.text(x + TW / 2, TY + 64, g.fit(sub, 11, TW - 6), 11,
+                   on ? theme.onacc : theme.dim, TF_CENTER);
     }
 
     void draw_card(Gfx &g, int y, const std::string &title,
@@ -375,8 +677,16 @@ struct Shade : ScreenView {
         g.text(240, 42, now_date(), 12, theme.dim, TF_CENTER);
         icon(g, "sliders", 434, 39, 22, theme.dim);
 
-        // quick tiles: Wi-Fi, sound (MPD mute), player, power
-        draw_tile(g, 0, "wifi", "Wi-Fi", wifi);
+        // Quick tiles: Wi-Fi, sound (MPD mute), player, power, airplane mode.
+        // The Wi-Fi tile separates the saved choice from the hardware: the
+        // fill needs a live link, the icon shows intent, the caption the state.
+        const bool wifi_up = net.iface && net.up && !air;
+        const char *wifi_sub = air ? "полёт"
+                             : !net.iface ? "нет wlan0"
+                             : !wifi ? "выкл."
+                             : wifi_up ? "в сети" : "нет сети";
+        draw_tile(g, 0, "wifi", "Wi-Fi", wifi_up, net.iface, wifi_sub,
+                  wifi && !air && !wifi_up);
         draw_tile(g, 1, "volume", "Звук", mpd->connected() && vol > 0);
         draw_tile(g, 2, "music", "Плеер", false);
         draw_tile(g, 3, "power", "Питание", false);
@@ -456,7 +766,7 @@ struct Shade : ScreenView {
         }
         if (hit(x, y, 428, 32, 44, 44)) { app.open("set-root"); return true; }
 
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < TILES; i++) {
             if (!hit(x, y, tx(i), TY, TW, TH)) continue;
             switch (i) {
             case 0: toggle_wifi(); break;

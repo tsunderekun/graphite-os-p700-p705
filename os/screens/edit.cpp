@@ -1,17 +1,16 @@
-// edit — tile arrangement for the home screen. Only the five real shell apps
-// are known here; the first tile is the live now-playing tile and is fed by the
-// shared MPD client.
+// edit — tile arrangement for the home screen. Tile names, meta lines and
+// glyphs come from the shared catalog (screens/apps.cpp), the same source the
+// launcher and home use, so a pinned screen cannot be missing here. The first
+// tile is the live now-playing tile and is fed by the shared MPD client.
 #include "graphite.h"
+#include "apphost.h"
+#include "catalog.h"
+#include "format.h"
 #include "mpd.h"
+#include "pins.h"
 #include <cstdio>
 #include <string>
 #include <vector>
-
-// Pins are owned by screens/apps.cpp (single load, shared by both screens).
-namespace gpins {
-const std::vector<std::string> &list();
-void remove(const std::string &id);
-}
 
 namespace {
 
@@ -28,6 +27,18 @@ std::string base_name(const std::string &path) {
     return name;
 }
 
+// First word of a launch line without its path: "dillo" for "/usr/bin/dillo -x".
+// Same rule as home.cpp, used to avoid a second copy of an already hosted app.
+std::string command_base(const std::string &cmd) {
+    std::string s = cmd;
+    if (s.compare(0, 9, "xterm -e ") == 0) s = s.substr(9);
+    size_t sp = s.find(' ');
+    if (sp != std::string::npos) s = s.substr(0, sp);
+    size_t slash = s.find_last_of('/');
+    if (slash != std::string::npos) s = s.substr(slash + 1);
+    return s;
+}
+
 std::string fmt_time(double seconds) {
     int sec = (int)(seconds + 0.5);
     if (sec < 0) sec = 0;
@@ -42,40 +53,30 @@ std::string fmt_time(double seconds) {
     return b;
 }
 
-struct TileInfo {
-    const char *id;
-    const char *icon;
-    const char *label;
-    const char *meta;
-    bool live;
-};
-
-const TileInfo kTiles[] = {
-    {"player",   "music",    "",           "",            true},
-    {"files",    "folder",   "Файлы",      "/media/sd",   false},
-    {"terminal", "terminal", "Терминал",   "shell",       false},
-    {"set-root", "sliders",  "Настройки",  "тема и звук", false},
-    {"notes",    "note",     "Заметки",    "заметки",     false},
-    {"browser",  "globe",    "Браузер",    "dillo",       false},
-};
-
-const TileInfo *find(const std::string &id) {
-    for (const TileInfo &t : kTiles)
-        if (id == t.id) return &t;
-    return nullptr;
-}
-
 const int kTop = 96;        // under the 64 px edit bar
 const int kColW = 212;
 const int kGapX = 8;
 const int kGapY = 6;
 const int kTileH = 176;
 
+// Same lookup as home.cpp: a catalog entry, plus the launcher's own "apps"
+// pseudo-tile, which is not in the catalog but can still be pinned by an old
+// pins file. Without it such a pin would be invisible here and could not be
+// removed.
+const AppEntry *tile_entry(const std::string &id) {
+    if (id == "apps") {
+        static const AppEntry e = {"apps", "Приложения", "", "grid", ""};
+        return &e;
+    }
+    return app_entry(id);
+}
+
 struct Item {
     int x, y, w, h;
     std::string id;
     bool add;
     bool live;
+    bool overflow = false;   // legacy pin beyond gpins::kMaxTiles: home skips it
 };
 
 struct Edit : ScreenView {
@@ -165,11 +166,15 @@ struct Edit : ScreenView {
             y += kTileH + kGapY;
         }
 
+        int slot = 0;   // index among app tiles, in the order home draws them
         for (const std::string &id : pins) {
             if (id == "player") continue;
-            if (!find(id)) continue;
+            const AppEntry *e = tile_entry(id);
+            if (!e) continue;   // stale pin of a removed app
             int x = col == 0 ? 24 : 24 + kColW + kGapX;
-            out.push_back({x, y, kColW, kTileH, id, false, false});
+            bool over = slot >= gpins::kMaxTiles;
+            out.push_back({x, y, kColW, kTileH, id, false, false, over});
+            slot++;
             if (col == 1) {
                 y += kTileH + kGapY;
                 col = 0;
@@ -182,8 +187,8 @@ struct Edit : ScreenView {
         out.push_back({x, y, kColW, kTileH, "", true, false});
     }
 
-    void draw_tile(Gfx &g, const Item &it, const TileInfo *t) {
-        if (t && t->live) {
+    void draw_tile(Gfx &g, const Item &it) {
+        if (it.live) {
             g.rect(it.x, it.y, it.w, it.h, theme.accent);
             icon(g, "music", it.x + 16, it.y + 16, 34, theme.onacc);
             g.text(it.x + 16, it.y + it.h - 52,
@@ -194,8 +199,22 @@ struct Edit : ScreenView {
             icon(g, live_play_ ? "pause" : "play", it.x + it.w - 46,
                  it.y + it.h - 50, 32, theme.onacc);
         } else {
-            ui_tile(g, it.x, it.y, it.w, it.h, t ? t->icon : "grid",
-                    t ? t->label : "", t ? t->meta : "", false);
+            const AppEntry *e = tile_entry(it.id);
+            if (!e) return;
+            // Catalog entry, drawn like home: glyph or the letter badge for a
+            // .desktop app whose icon is not in the glyph table.
+            g.rect(it.x, it.y, it.w, it.h, theme.surf);
+            app_icon(g, *e, it.x + 16, it.y + 16, 34, theme.fg);
+            g.text(it.x + 16, it.y + it.h - 52, g.fit(e->name, 16, it.w - 32),
+                   16, theme.fg, TF_BOLD);
+            // A pin kept from a larger legacy file: it is still listed (and
+            // removable) here, but home has no free row for it.
+            if (it.overflow)
+                g.text(it.x + 16, it.y + it.h - 28, "не помещается на Пуск", 12,
+                       theme.accent);
+            else if (!e->meta.empty())
+                g.text(it.x + 16, it.y + it.h - 28,
+                       g.fit(e->meta, 12, it.w - 32), 12, theme.dim);
         }
 
         // Remove control: 22 px mark, 44 px hit area (see tap()).
@@ -229,7 +248,7 @@ struct Edit : ScreenView {
             v.y -= scroll_;
             if (v.y >= 800 || v.y + v.h <= 96) continue;
             if (v.add) draw_add(g, v);
-            else draw_tile(g, v, find(v.id));
+            else draw_tile(g, v);
         }
 
         // Header last: opaque, keeps scrolled tiles out of the bar.
@@ -239,6 +258,22 @@ struct Edit : ScreenView {
             g.rect(0, 96, 480, 4, theme.bg);   // no glyph bleed under the bar
         }
         g.text(24, 42, "Плитки", 24, theme.fg, TF_LIGHT);
+        // Pin budget: what the launcher can show, not just what the file holds.
+        // A legacy file with extra ids is called out instead of silently
+        // hiding them on the home screen (P2-05).
+        const int pinned = gpins::tile_count();
+        const int over = gpins::overflow();
+        if (over > 0) {
+            std::string note = std::to_string(pinned) + "/" +
+                               std::to_string(gpins::kMaxTiles) +
+                               " · сверх лимита " +
+                               ru_count(over, "плитка", "плитки", "плиток");
+            g.text(24, 72, note, 11, theme.accent);
+        } else {
+            g.text(24, 72, std::to_string(pinned) + "/" +
+                   std::to_string(gpins::kMaxTiles) + " · на Пуске", 11,
+                   theme.dim);
+        }
         g.text(456, 50, "ГОТОВО", 13, theme.accent, TF_RIGHT | TF_BOLD);
     }
 
@@ -259,6 +294,21 @@ struct Edit : ScreenView {
             }
             if (x >= it.x + it.w - 52 && cy < it.y + 44) {
                 gpins::remove(it.id);
+                return true;
+            }
+            // Catalog tile: a screen opens its page, a .desktop pin launches the
+            // app through apphost (same resume rule as home, so the other slot
+            // cannot start a second copy of the same program).
+            const AppEntry *e = tile_entry(it.id);
+            if (e && !e->exec.empty()) {
+                const char *run = apphost_command();
+                if (apphost_active() && run && *run &&
+                    command_base(run) == command_base(e->exec)) {
+                    apphost_resume();
+                    return true;
+                }
+                if (!app_launch(*e))
+                    app.toast("Не удалось запустить");
                 return true;
             }
             app.open(it.id.c_str());

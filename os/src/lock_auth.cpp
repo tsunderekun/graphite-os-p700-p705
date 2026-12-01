@@ -22,11 +22,30 @@ std::array<unsigned char, 32> sha256(const std::string &s) {
  std::array<unsigned char,32> out{};for(int i=0;i<8;i++)for(int j=0;j<4;j++)out[i*4+j]=(unsigned char)(h[i]>>(24-8*j));return out;
 }
 std::string hex(const unsigned char *p,size_t n){static const char*d="0123456789abcdef";std::string s;for(size_t i=0;i<n;i++){s+=d[p[i]>>4];s+=d[p[i]&15];}return s;}
-bool load(std::string &salt,std::string &hash,const char*path){struct stat st{};if(stat(path,&st)||!S_ISREG(st.st_mode)||(st.st_mode&0777)!=0600)return false;FILE*f=fopen(path,"rb");if(!f)return false;char a[128]{},b[128]{},extra[2]{};bool ok=fgets(a,sizeof a,f)&&fgets(b,sizeof b,f)&&!fgets(extra,sizeof extra,f);fclose(f);salt=a;hash=b;if(!ok)return false;if(!salt.empty()&&salt.back()=='\n')salt.pop_back();if(!hash.empty()&&hash.back()=='\n')hash.pop_back();return salt.size()==32&&hash.size()==64;}
+Result load(std::string &salt,std::string &hash,const char*path){
+ struct stat st{};
+ if(lstat(path,&st)){return errno==ENOENT?Result::NotEnabled:Result::IoError;}
+ if(!S_ISREG(st.st_mode)||(st.st_mode&0777)!=0600)return Result::InvalidFile;
+ FILE*f=fopen(path,"rb");if(!f)return Result::IoError;
+ char a[128]{},b[128]{},extra[2]{};
+ bool got_a=fgets(a,sizeof a,f)!=nullptr,got_b=got_a&&fgets(b,sizeof b,f)!=nullptr;
+ bool got_extra=got_b&&fgets(extra,sizeof extra,f)!=nullptr;
+ bool read_error=ferror(f)!=0;fclose(f);
+ if(read_error)return Result::IoError;
+ if(!got_a||!got_b||got_extra)return Result::InvalidFile;
+ salt=a;hash=b;
+ if(!salt.empty()&&salt.back()=='\n')salt.pop_back();
+ if(!hash.empty()&&hash.back()=='\n')hash.pop_back();
+ if(salt.size()!=32||hash.size()!=64)return Result::InvalidFile;
+ for(char c:salt)if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return Result::InvalidFile;
+ for(char c:hash)if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return Result::InvalidFile;
+ return Result::Ok;
+}
 }
 bool valid_pin(const std::string&p){if(p.size()<4||p.size()>8)return false;for(char c:p)if(c<'0'||c>'9')return false;return true;}
-bool enabled(const char*path){std::string a,b;return load(a,b,path);}
+State state(const char*path){std::string a,b;Result r=load(a,b,path);return r==Result::NotEnabled?State::Disabled:r==Result::Ok?State::Enabled:State::Error;}
+bool enabled(const char*path){return state(path)!=State::Disabled;}
 Result set(const std::string&p,const char*path){if(!valid_pin(p))return Result::InvalidPin;int r=open("/dev/urandom",O_RDONLY);if(r<0)return Result::IoError;unsigned char salt[16];size_t n=0;while(n<sizeof salt){ssize_t z=read(r,salt+n,sizeof salt-n);if(z<=0){close(r);return Result::IoError;}n+=z;}close(r);std::string s=hex(salt,sizeof salt),h=hex(sha256(s+p).data(),32),tmp=std::string(path)+".tmp";int fd=open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600);if(fd<0)return Result::IoError;std::string data=s+"\n"+h+"\n";bool ok=write(fd,data.data(),data.size())==(ssize_t)data.size()&&fsync(fd)==0&&fchmod(fd,0600)==0;int e=errno;close(fd);if(!ok||rename(tmp.c_str(),path)){unlink(tmp.c_str());errno=e;return Result::IoError;}return Result::Ok;}
-Result verify(const std::string&p,const char*path){std::string s,h;if(!load(s,h,path))return Result::NotEnabled;auto got=hex(sha256(s+p).data(),32);unsigned char diff=0;for(size_t i=0;i<64;i++)diff|=(unsigned char)(got[i]^h[i]);return diff?Result::WrongPin:Result::Ok;}
+Result verify(const std::string&p,const char*path){std::string s,h;Result loaded=load(s,h,path);if(loaded!=Result::Ok)return loaded;auto got=hex(sha256(s+p).data(),32);unsigned char diff=0;for(size_t i=0;i<64;i++)diff|=(unsigned char)(got[i]^h[i]);return diff?Result::WrongPin:Result::Ok;}
 Result clear(const std::string&p,const char*path){Result r=verify(p,path);if(r!=Result::Ok)return r;return unlink(path)==0?Result::Ok:Result::IoError;}
 }

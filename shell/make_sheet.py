@@ -28,17 +28,17 @@ H = rows * (th + label_h + pad) + pad + 44
 sheet = Image.new("RGB", (W, H), (12, 14, 16))
 d = ImageDraw.Draw(sheet)
 
-f_title = ImageFont.truetype(r".\shell\fonts\DejaVuSans-ExtraLight.ttf", 26)
-f_cap = ImageFont.truetype(r".\shell\fonts\DejaVuSans.ttf", 13)
+f_title = ImageFont.truetype(r"D:\lg-test\shell\fonts\DejaVuSans-ExtraLight.ttf", 26)
+f_cap = ImageFont.truetype(r"D:\lg-test\shell\fonts\DejaVuSans.ttf", 13)
 d.text((pad, 8), "graphite shell — Metro, 15 экранов 480×800", fill=(232, 235, 238), font=f_title)
 
 for i, (fn, cap) in enumerate(items):
     col, row = i % cols, i // cols
     x = pad + col * (tw + pad)
     y = 44 + row * (th + label_h + pad)
-    im = Image.open(r".\artifacts\shell" + "\\" + fn).convert("RGB").resize((tw, th))
+    im = Image.open(r"D:\lg-test\artifacts\shell" + "\\" + fn).convert("RGB").resize((tw, th))
     sheet.paste(im, (x, y))
     d.text((x, y + th + 5), cap, fill=(142, 149, 162), font=f_cap)
 
-sheet.save(r".\artifacts\shell\metro-sheet.png")
+sheet.save(r"D:\lg-test\artifacts\shell\metro-sheet.png")
 print("sheet", sheet.size)

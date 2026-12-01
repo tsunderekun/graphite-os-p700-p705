@@ -20,6 +20,7 @@ static const Item kItems[] = {
 struct Menu : ScreenView {
     const char *id() const override { return "menu"; }
     bool overlay() const override { return true; }
+    bool transient() const override { return true; }
 
     void draw(Gfx &g) override {
         for (int y = 0; y < 800; y++)

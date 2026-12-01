@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GPicView
+Name[ru]=Просмотр изображений
+Exec=gpicview %f
+Icon=gpicview
+Terminal=false
+MimeType=image/png;image/jpeg;image/gif;

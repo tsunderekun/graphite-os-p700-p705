@@ -9,6 +9,9 @@
 #   /usr/local/bin/wifi-supervisor          single owner of wlan0 (watchdog)
 #   /etc/init.d/wifi + boot/default         starts the supervisor before X
 #   /etc/local.d/wifi.start                 moved to .graphite-bak (fallback)
+#   /usr/local/bin/session-run              session mode dispatcher / wait loop
+#   /etc/init.d/session + boot/default      the graphical session as a service
+#   /etc/local.d/zz-mode.start              moved to .graphite-bak (fallback)
 #
 # With --fstab only (separate, opt-in):
 #   /etc/fstab                              root line + tmpfs /tmp
@@ -35,11 +38,14 @@ usage() {
 usage: sh install.sh [--fstab [--root-uuid UUID]] [--rollback]
 
   (no options)   install logrotate config, hourly runner, lastkmsg, noatime,
-                 the Wi-Fi supervisor and its /etc/init.d/wifi service
+                 the Wi-Fi supervisor and its /etc/init.d/wifi service, and
+                 the session service (/etc/init.d/session + session-run);
+                 /etc/local.d/zz-mode.start is moved to .graphite-bak
   --fstab        also merge the root + tmpfs /tmp lines into /etc/fstab
   --root-uuid U  rootfs UUID for --fstab (blkid /dev/mmcblk0p20)
   --rollback     remove installed files, restore /etc/fstab backup, put
-                 /etc/local.d/wifi.start back and drop the wifi service
+                 /etc/local.d/wifi.start and zz-mode.start back, drop the
+                 wifi and session services
 EOF
 }
 
@@ -87,6 +93,27 @@ backup_once() {
 
 rollback() {
 	echo "== rollback =="
+	# The session goes first: it owns the framebuffer. After rollback the old
+	# local.d script starts it again on the next boot.
+	if [ -x /etc/init.d/session ]; then
+		rc-service session stop >/dev/null 2>&1 || true
+	fi
+	rc-update del session boot >/dev/null 2>&1 || true
+	rc-update del session default >/dev/null 2>&1 || true
+	if [ -e /etc/local.d/zz-mode.start.graphite-bak ]; then
+		mv -f /etc/local.d/zz-mode.start.graphite-bak /etc/local.d/zz-mode.start
+		echo "restored: /etc/local.d/zz-mode.start (session starts from local again)"
+	fi
+	for f in /etc/init.d/session /usr/local/bin/session-run; do
+		if [ -e "$f" ]; then
+			rm -f "$f"
+			echo "removed: $f"
+		fi
+	done
+	if [ -e /etc/init.d/session.graphite-bak ]; then
+		cp -p /etc/init.d/session.graphite-bak /etc/init.d/session
+		echo "restored: /etc/init.d/session from .graphite-bak"
+	fi
 	rc-service wifi stop >/dev/null 2>&1 || true
 	rc-update del wifi default >/dev/null 2>&1 || true
 	rc-update del wifi boot >/dev/null 2>&1 || true
@@ -128,7 +155,7 @@ rollback() {
 		echo "restored: /etc/conf.d/logbookd (logbookd restarted)"
 	fi
 	echo "kept: logrotate package, crond service, /var/log/last_kmsg.prev,"
-	echo "      /var/log/wifi-supervisor.log"
+	echo "      /var/log/wifi-supervisor.log, /var/log/graphite-session.log"
 	echo "reboot to drop the /tmp tmpfs and the noatime flag"
 	exit 0
 }
@@ -301,6 +328,86 @@ else
 	fi
 fi
 
+# ------------------------------------------------------------------- session --
+# The graphical session used to be /etc/local.d/zz-mode.start with `exec`,
+# which left the `local` service in "starting" forever. It is an OpenRC
+# service now: /etc/init.d/session runs /usr/local/bin/session-run under
+# start-stop-daemon, so status/stop/restart and rc-status work. The local.d
+# file is kept as .graphite-bak and comes back on --rollback.
+SESSION_INIT=/etc/init.d/session
+SESSION_RUN=/usr/local/bin/session-run
+SESSION_FALLBACK=/etc/local.d/zz-mode.start
+SESSION_CHANGED=0
+
+for f in session.initd session-run.sh; do
+	[ -f "$SRC/$f" ] || {
+		echo "error: missing $SRC/$f" >&2
+		exit 1
+	}
+done
+
+if [ -f "$SESSION_RUN" ] && [ "$(cat "$SESSION_RUN")" = "$(cat "$SRC/session-run.sh")" ]; then
+	echo "session: $SESSION_RUN unchanged"
+else
+	cp "$SRC/session-run.sh" "$SESSION_RUN"
+	chmod 0755 "$SESSION_RUN"
+	SESSION_CHANGED=1
+	echo "installed: $SESSION_RUN"
+fi
+
+if [ -f "$SESSION_INIT" ] && [ "$(cat "$SESSION_INIT")" = "$(cat "$SRC/session.initd")" ]; then
+	echo "session: $SESSION_INIT unchanged"
+else
+	backup_once "$SESSION_INIT"
+	cp "$SRC/session.initd" "$SESSION_INIT"
+	chmod 0755 "$SESSION_INIT"
+	SESSION_CHANGED=1
+	echo "installed: $SESSION_INIT"
+fi
+
+# boot is where `local` lives and default runs after boot; the session is in
+# both so `after wifi` / `after local` are honoured whichever runlevel the
+# distro puts `local` in. OpenRC starts a service once, the second entry is a
+# no-op (same pattern as wifi above).
+rc-update add session boot >/dev/null 2>&1 || true
+rc-update add session default >/dev/null 2>&1 || true
+
+if [ -e "$SESSION_FALLBACK" ]; then
+	if [ -e "$SESSION_FALLBACK.graphite-bak" ]; then
+		rm -f "$SESSION_FALLBACK"
+	else
+		mv "$SESSION_FALLBACK" "$SESSION_FALLBACK.graphite-bak"
+	fi
+	echo "disabled: $SESSION_FALLBACK (fallback kept as $SESSION_FALLBACK.graphite-bak)"
+fi
+
+# The initramfs recovery hook (init_2nd.sh) copies /fix/zz-mode.start and
+# /fix/session-* over the rootfs on every boot. With the old local.d file in
+# /fix the next boot would restore the `exec` and hang `local` again.
+if [ -e /fix/zz-mode.start ]; then
+	echo "warning: /fix/zz-mode.start exists — the initramfs recovery hook copies" >&2
+	echo "         it back to /etc/local.d/ on every boot and undoes this change." >&2
+	echo "         Update it before rebooting; see notes/P1-16-OPENRC.md." >&2
+fi
+
+# Never start or restart the session from here: the installer usually runs
+# over SSH inside the very session it would kill, and an old local.d session
+# must not be doubled.
+if rc-service session status >/dev/null 2>&1; then
+	if [ "$SESSION_CHANGED" -eq 1 ]; then
+		echo "session: service is running; files changed — apply with:"
+		echo "         rc-service session restart   (the screen goes blank briefly)"
+	else
+		echo "session: service already running, files unchanged"
+	fi
+elif [ -S /tmp/.X11-unix/X0 ] || [ -n "$(pidof graphite-shell 2>/dev/null)" ] ||
+	[ -n "$(pidof lp7player 2>/dev/null)" ]; then
+	echo "session: a session started by local.d is still running; reboot to move"
+	echo "         it to the service (rc-service session stop, then start, works too)"
+else
+	echo "session: not running yet; it starts on boot or: rc-service session start"
+fi
+
 # ---------------------------------------------------------------------- fstab --
 install_fstab() {
 	[ -f "$SRC/fstab.graphite" ] || {
@@ -389,11 +496,17 @@ echo "== wifi supervisor =="
 rc-service wifi status 2>&1 | head -n 2 || true
 cat /run/wifi-supervisor.state 2>/dev/null || echo "no /run/wifi-supervisor.state yet"
 
+echo "== session service =="
+rc-service session status 2>&1 | head -n 2 || true
+cat /run/session.pid 2>/dev/null || echo "no /run/session.pid yet (session starts on boot)"
+
 cat <<'EOF'
 
 next steps:
-  1. reboot to apply lastkmsg ordering, noatime and the /tmp tmpfs
+  1. reboot to apply lastkmsg ordering, noatime, the /tmp tmpfs and the
+     session service (local.d/zz-mode.start is now .graphite-bak)
   2. after reboot run: sh verify.sh
   3. Wi-Fi: rc-service wifi status · cat /run/wifi-supervisor.state
+  4. session: rc-service session status · rc-status | grep -E 'local|session'
 rollback: sh install.sh --rollback
 EOF

@@ -44,6 +44,7 @@ struct Power : ScreenView {
     char error[96] = {};
 
     const char *id() const override { return "power"; }
+    bool transient() const override { return true; }
 
     void draw(Gfx &g) override {
         ui_bg(g);

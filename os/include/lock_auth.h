@@ -4,6 +4,9 @@
 
 namespace lock_auth {
 enum class Result { Ok, InvalidPin, NotEnabled, WrongPin, IoError, InvalidFile };
+enum class State { Disabled, Enabled, Error };
+State state(const char *path = "/etc/graphite-pin");
+// Fail closed: every state except an unequivocally absent PIN requires the PIN gate.
 bool enabled(const char *path = "/etc/graphite-pin");
 Result set(const std::string &pin, const char *path = "/etc/graphite-pin");
 Result verify(const std::string &pin, const char *path = "/etc/graphite-pin");

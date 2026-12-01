@@ -20,6 +20,13 @@
 # the supervisor restarts it once per 10 minutes (the process is ours, see
 # notes/WIFI-ROBUSTNESS.md: single owner for the WLAN stack).
 #
+# Airplane mode (P1-3): when /etc/lgtest-settings has airplane=1 the radio is
+# kept soft-blocked and the Wi-Fi stack never starts. /etc/init.d/wifi calls
+# `wifi-supervisor --airplane-park` once at boot (loads the driver so phy0
+# exists, blocks it, publishes wpa_state=AIRPLANE) and does not start the
+# supervisor. A supervisor that is already running parks itself on the next
+# cycle if airplane turns 1; it never unblocks a radio.
+#
 # The UI reads /run/wifi-supervisor.state (written atomically, no secrets):
 #   ts iface_up wpa_state ssid bssid ip gw dns_ok dns_server rssi_dbm
 #   reconnects last_error last_change
@@ -41,7 +48,7 @@
 # Tuning (environment, also useful for host runs):
 #   WIFI_IFACE WIFI_CONF WIFI_CTRL WIFI_STATE WIFI_PIDFILE WIFI_LOCKDIR
 #   WIFI_LOG WIFI_INTERVAL WIFI_ASSOC_MIN WIFI_DHCP_MIN WIFI_CTRL_RESTART
-#   WIFI_LOG_MAX WIFI_MODDIR
+#   WIFI_LOG_MAX WIFI_MODDIR WIFI_SETTINGS WIFI_RFKILL_DIR
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -53,6 +60,8 @@ STATE=${WIFI_STATE:-/run/wifi-supervisor.state}
 PIDFILE=${WIFI_PIDFILE:-/run/wifi-supervisor.pid}
 LOCKDIR=${WIFI_LOCKDIR:-/run/wifi-supervisor.lock}
 LOGFILE=${WIFI_LOG:-/var/log/wifi-supervisor.log}
+SETTINGS=${WIFI_SETTINGS:-/etc/lgtest-settings}
+RFKILL_DIR=${WIFI_RFKILL_DIR:-/sys/class/rfkill}
 INTERVAL=${WIFI_INTERVAL:-20}
 ASSOC_MIN=${WIFI_ASSOC_MIN:-30}
 DHCP_MIN=${WIFI_DHCP_MIN:-30}
@@ -96,6 +105,39 @@ iface_is_up() {
 	0x* | [0-9]*) [ $(($flags & 1)) -eq 1 ] ;;
 	*) return 1 ;;
 	esac
+}
+
+# Airplane mode (P1-3): "airplane=1" in /etc/lgtest-settings means the radio
+# stays blocked and the Wi-Fi stack never starts, including after a reboot.
+airplane_on() {
+	[ "$(sed -n 's/^airplane=//p' "$SETTINGS" 2>/dev/null | head -n 1)" = "1" ]
+}
+
+# Block/unblock only the radios airplane mode owns: the Wi-Fi phy (cfg80211
+# rfkill, named phy0) and the Bluetooth power node (bt_power). The rfkill CLI
+# matches type keywords or numeric indices, not the "phy0" name on every
+# version, so the sysfs soft node is written directly — that is exactly what
+# `rfkill block` does. Never called with 0 from this script: the supervisor
+# must not unblock a radio the UI or a boot policy blocked.
+radio_set() {  # $1: 1 = block; returns 0 if at least one node was written
+	_want=$1
+	_hit=0
+	for _d in "$RFKILL_DIR"/rfkill*; do
+		[ -d "$_d" ] || continue
+		_t=$(cat "$_d/type" 2>/dev/null)
+		_n=$(cat "$_d/name" 2>/dev/null)
+		case "$_t" in
+		wlan | bluetooth) ;;
+		*)
+			case "$_n" in
+			phy[0-9]* | bt_power) ;;
+			*) continue ;;
+			esac
+			;;
+		esac
+		echo "$_want" >"$_d/soft" 2>/dev/null && _hit=$((_hit + 1))
+	done
+	[ "$_hit" -gt 0 ]
 }
 
 ensure_modules() {
@@ -290,6 +332,76 @@ cleanup() {
 
 on_signal() { STOP=1; }
 
+# Airplane mode reached the supervisor while it was running (the shade blocks
+# the radio and stops the service, but a manual start or a late `rfkill
+# unblock all` must not be able to cancel the mode): block, publish the
+# AIRPLANE stage and leave the Wi-Fi stack off.
+park_airplane() {
+	# Release the stack this supervisor owns (the UI path also runs
+	# `rc-service wifi stop`, this covers a settings change from elsewhere).
+	for _p in $(pidof udhcpc 2>/dev/null); do
+		tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null | grep -q "$IFACE" &&
+			kill -TERM "$_p" 2>/dev/null
+	done
+	if pidof wpa_supplicant >/dev/null 2>&1; then
+		kill -TERM $(pidof wpa_supplicant) 2>/dev/null
+	fi
+	ip link set "$IFACE" down 2>/dev/null
+	S_IFACE_UP=0
+	S_WPA=AIRPLANE
+	S_SSID=
+	S_BSSID=
+	S_IP=
+	S_GW=
+	S_DNS_OK=0
+	S_DNS=
+	S_RSSI=
+	S_ERR="режим полёта: Wi-Fi выключен"
+	if ! radio_set 1; then
+		S_ERR="режим полёта: узлы rfkill не найдены"
+	fi
+	S_CHANGE=$NOW
+	write_state
+	log_event airplane "режим полёта: supervisor остановлен, радио заблокировано"
+	rm -f "$PIDFILE"
+	rm -rf "$LOCKDIR"
+	exit 0
+}
+
+# --------------------------------------------------------------- one-shot --
+#
+# `wifi-supervisor --airplane-park` blocks the radios once and exits; it is
+# called by /etc/init.d/wifi at boot when /etc/lgtest-settings says airplane=1
+# (the supervisor itself must not stay running then). Modules are loaded first
+# only because the rfkill node phy0 exists while wlan.ko is loaded and the
+# shade reads its soft state; the link stays down and cfg80211 refuses to
+# bring it up while the radio is blocked (ERFKILL), so nothing transmits.
+# The chip is not powered down: Linux 3.4 rfkill block only calls dev_close(),
+# and rmmod is forbidden by notes/WIFI-ROBUSTNESS.md.
+if [ "$1" = "--airplane-park" ]; then
+	ensure_modules || log_event mod "режим полёта: модули wlan не загрузились"
+	ip link set "$IFACE" down 2>/dev/null
+	if radio_set 1; then
+		log_event airplane "режим полёта: радио заблокировано, Wi-Fi выключен"
+	else
+		log_event airplane "режим полёта: узлы rfkill не найдены"
+	fi
+	NOW=$(date +%s)
+	S_IFACE_UP=0
+	S_WPA=AIRPLANE
+	S_SSID=
+	S_BSSID=
+	S_IP=
+	S_GW=
+	S_DNS_OK=0
+	S_DNS=
+	S_RSSI=
+	S_ERR="режим полёта: Wi-Fi выключен"
+	S_CHANGE=$NOW
+	write_state
+	exit 0
+fi
+
 # -------------------------------------------------------------------- start --
 
 mkdir -p /run 2>/dev/null
@@ -328,6 +440,10 @@ log_event start "запущен (интервал ${INTERVAL} с)"
 
 while [ "$STOP" -eq 0 ]; do
 	NOW=$(date +%s)
+	# Airplane mode: park before touching wlan0 (modules, link, supplicant).
+	if airplane_on; then
+		park_airplane
+	fi
 	# A UI connect may legitimately sit in SCANNING (hidden network) for a
 	# while; do not force enable_network/reassociate during that window.
 	BUSY=0

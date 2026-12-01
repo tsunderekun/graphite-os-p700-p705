@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Dillo Local
+Name[ru]=Дилло (локальный)
+Exec=/usr/local/bin/dillo %u
+Icon=dillo
+MimeType=text/html;

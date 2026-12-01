@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Wildcard Viewer
+Exec=wild %f
+Icon=wild
+MimeType=image/*;*/*;

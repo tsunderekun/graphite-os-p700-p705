@@ -62,6 +62,38 @@ if [ -n "$target" ]; then
 fi
 
 excludes='--exclude=proc --exclude=sys --exclude=dev --exclude=run --exclude=tmp --exclude=mnt --exclude=media --exclude=var/cache --exclude=var/log/* --exclude=var/tmp --exclude=**/.git --exclude=**/*.swp --exclude=**/.cache --exclude=etc/machine-id --exclude=etc/ssh/ssh_host_* --exclude=**/ssh_host_*_key --exclude=**/*host_key* --exclude=**/*.pem --exclude=**/id_rsa --exclude=**/id_ed25519 --exclude=root/.ssh --exclude=**/.ssh --exclude=etc/wpa_supplicant*.conf --exclude=**/.bash_history --exclude=**/.ash_history --exclude=var/lib/mpd/state --exclude=var/lib/mpd/playlists/* --exclude=etc/graphite-pin --exclude=etc/runlevels/*/dropbear --exclude=etc/runlevels/*/telnetd --exclude=etc/dropbear --exclude=**/build --exclude=**/out --exclude=**/CMakeFiles'
+
+# CA certificates are public, but the blanket `**/*.pem` exclusion also matches
+# /etc/ssl/certs/ca-cert-*.pem, the targets of the hash links.  Without them
+# every link dangles and TLS verification fails on the installed system (found
+# on the 0.2.0 image: `wget https://…` could not verify any chain).  Recreate
+# them from the Mozilla sources, which stay in the image as .crt files.
+CA_SRC=/usr/share/ca-certificates/mozilla
+ca_links_into() {
+    root=$1
+    [ -d "$root$CA_SRC" ] || return 0
+    mkdir -p "$root/etc/ssl/certs"
+    for crt in "$root$CA_SRC"/*.crt; do
+        [ -f "$crt" ] || continue
+        name=${crt##*/}
+        name=${name%.crt}
+        ln -sf "$CA_SRC/$name.crt" "$root/etc/ssl/certs/ca-cert-$name.pem"
+    done
+}
+ca_links_into_tar() {
+    archive=$1
+    [ -d "$CA_SRC" ] || return 0
+    tmp=$(mktemp -d) || return 0
+    mkdir -p "$tmp/etc/ssl/certs"
+    for crt in "$CA_SRC"/*.crt; do
+        [ -f "$crt" ] || continue
+        name=${crt##*/}
+        name=${name%.crt}
+        ln -s "$CA_SRC/$name.crt" "$tmp/etc/ssl/certs/ca-cert-$name.pem"
+    done
+    tar rf "$archive" -C "$tmp" etc/ssl/certs 2>/dev/null || true
+    rm -rf "$tmp"
+}
 if [ "$keep_user_state" -ne 1 ]; then
     excludes="$excludes --exclude=home/*/os --exclude=home/*/.config/graphite/notes* --exclude=home/*/.config/graphite/pins --exclude=home/*/.config/graphite/reader.state --exclude=home/*/.config/graphite/player.state"
 fi
@@ -80,6 +112,7 @@ if [ -n "$tar_out" ]; then
         echo 'tar failed; partial archive removed.' >&2
         exit 1
     fi
+    ca_links_into_tar "$tar_out"
     echo 'Archive summary:'
     ls -lh "$tar_out"
     sha256sum "$tar_out" 2>/dev/null || true
@@ -96,6 +129,19 @@ else
     for item in $excludes; do set -- "$@" "$item"; done
     (cd / && tar cf - "$@" .) | (cd "$target" && tar xpf -)
 fi
+
+ca_links_into "$target"
+
+# The shell keeps pins, notes and reader state under $HOME/.config.  Any helper
+# that ever ran as root leaves that tree root-owned, and then the user cannot
+# save a note at all (found on the 0.2.0 image: /home/user/.config was 0755
+# root:root).  Hand the whole .config tree to the home directory's own owner.
+for home in "$target"/home/*; do
+    [ -d "$home" ] || continue
+    [ -d "$home/.config" ] || continue
+    owner=$(stat -c %u "$home" 2>/dev/null || echo 0)
+    chown -R "$owner:$owner" "$home/.config" 2>/dev/null || true
+done
 
 echo 'Staging summary:'
 du -sh "$target" 2>/dev/null || true

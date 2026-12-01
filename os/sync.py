@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
-"""Upload a local directory to the device (tar over ssh; the phone has no sftp).
+"""Upload a local directory to the phone (tar over ssh; the device has no sftp).
 
     python os/sync.py os /home/user/os
 
-Skips build/ and *.o so the device keeps its own objects.
-
-Environment:
-
-    GRAPHITE_HOST   device address (required)
-    GRAPHITE_USER   ssh user (default: user)
-    GRAPHITE_PASS   ssh password (required)
+Skips build/ and *.o so the device keeps its own objects. Credentials are the
+same as the rest of notes/ (user/147147); override the host with GRAPHITE_HOST.
 """
 import io
 import os
@@ -18,17 +13,9 @@ import tarfile
 
 import paramiko
 
-
-def env(name, default=None, required=False):
-    val = os.environ.get(name, default)
-    if required and not val:
-        sys.exit("error: %s is not set" % name)
-    return val
-
-
-HOST = env("GRAPHITE_HOST", required=True)
-USER = env("GRAPHITE_USER", "user")
-PWD = env("GRAPHITE_PASS", required=True)
+HOST = os.environ.get("GRAPHITE_HOST", "172.16.42.1")
+USER = os.environ.get("GRAPHITE_USER", "user")
+PWD = os.environ.get("GRAPHITE_PASS", "147147")
 
 
 def main():

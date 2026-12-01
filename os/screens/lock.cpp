@@ -3,10 +3,12 @@
 #include "power_policy.h"
 #include "lock_auth.h"
 #include "lock_guard.h"
+#include "apphost.h"
 
 #include <cstdio>
 #include <ctime>
 #include <algorithm>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -79,6 +81,17 @@ void chevron_up(Gfx &g, int cx, int top, int half, uint16_t c) {
     }
 }
 
+void finish_unlock() {
+    if (app.top() && !std::strcmp(app.top()->id(), "lock")) app.stack.pop_back();
+    while (app.top() && app.top()->transient()) app.stack.pop_back();
+    if (app.stack.empty()) app.open("home");
+    if (app.resume_app_on_unlock) {
+        apphost_resume();
+        app.resume_app_on_unlock = false;
+    }
+    app.invalidate();
+}
+
 struct Lock : ScreenView {
     int swipe_x = 0, swipe_y = 0;
     bool swiping = false;
@@ -99,7 +112,16 @@ struct Lock : ScreenView {
     void draw(Gfx &g) override {
         ui_bg(g);
 
-        if (lock_auth::enabled()) {
+        const lock_auth::State auth_state = lock_auth::state();
+        if (auth_state != lock_auth::State::Disabled) {
+            if (auth_state == lock_auth::State::Error) {
+                g.text(240, 210, "Хранилище PIN повреждено", 20, theme.accent, TF_CENTER);
+                g.text(240, 260, "Доступ закрыт", 16, theme.fg, TF_CENTER);
+                g.text(240, 314, "Восстановите PIN через доверенную", 14, theme.dim, TF_CENTER);
+                g.text(240, 338, "процедуру восстановления устройства", 14, theme.dim, TF_CENTER);
+                g.text(240, 726, "ОБЫЧНАЯ РАЗБЛОКИРОВКА ОТКЛЮЧЕНА", 11, theme.dim, TF_CENTER);
+                return;
+            }
             g.text(240, 118, "Введите PIN", 22, theme.fg, TF_CENTER);
             for (int i=0;i<(int)pin.size();i++) g.rect(240-((int)pin.size()-1)*18/2+i*18-4, 186, 8, 8, theme.accent);
             const char *keys[]={"1","2","3","4","5","6","7","8","9","DEL","0","OK"};
@@ -140,13 +162,14 @@ struct Lock : ScreenView {
 
     bool tap(int x, int y) override {
         if (lock_auth::enabled()) {
+            if (lock_auth::state() != lock_auth::State::Enabled) return true;
             if (limiter.blocked(app.now)) return true;
             if (y >= 244 && y < 550) {
                 int col=(x-42)/132,row=(y-244)/82;
                 if(x<42||col<0||col>2||row<0||row>3)return true;
                 int idx=row*3+col;
                 if(idx==9){if(!pin.empty())pin.pop_back();}
-                else if(idx==11){if(lock_auth::verify(pin)==lock_auth::Result::Ok){limiter.success();pin.clear();if(power_policy.wake(app.now))app.back();else app.toast("Ошибка записи подсветки");}else{pin.clear();limiter.reject(app.now);}}
+                else if(idx==11){if(lock_auth::verify(pin)==lock_auth::Result::Ok){limiter.success();pin.clear();if(power_policy.wake(app.now))finish_unlock();else app.toast("Ошибка записи подсветки");}else{pin.clear();limiter.reject(app.now);}}
                 else if(pin.size()<8){int digit=idx==10?0:idx+1;pin.push_back(char('0'+digit));}
             }
             return true;
@@ -176,7 +199,7 @@ struct Lock : ScreenView {
             if (!power_policy.wake(app.now)) app.toast("Ошибка записи подсветки");
             // Return to the screen that was active before locking; Home is
             // only the fallback when the lock was the first screen.
-            else app.back();
+            else finish_unlock();
         }
     }
     bool key(int ksym, bool down) override {

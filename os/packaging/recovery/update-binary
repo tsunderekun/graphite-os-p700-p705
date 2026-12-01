@@ -2,7 +2,7 @@
 set -u
 
 BOOTDEV=/dev/block/mmcblk0p9
-ROOTDEV=/dev/block/mmcblk0p20
+ROOTDEV=${GRAPHITE_ROOTDEV:-/dev/block/mmcblk0p20}
 BOOTMAX=8388608
 TMP=/tmp/graphite-recovery
 
@@ -25,6 +25,159 @@ abort() {
     exit 1
 }
 
+# Keep this preflight byte-for-byte in restore-binary and backup-binary.
+# mountinfo is authoritative; mounts is only a conservative compatibility
+# fallback for recoveries which do not expose /proc/self/mountinfo.
+mount_read_table() {
+    if [ -n "${GRAPHITE_MOUNTINFO:-}" ] && [ -r "$GRAPHITE_MOUNTINFO" ]; then
+        MOUNT_FORMAT=mountinfo; MOUNT_TABLE=$(cat "$GRAPHITE_MOUNTINFO" 2>/dev/null) || return 1; return 0
+    fi
+    if [ -n "${GRAPHITE_MOUNTS:-}" ]; then
+        [ -r "$GRAPHITE_MOUNTS" ] || return 1
+        MOUNT_FORMAT=mounts; MOUNT_TABLE=$(cat "$GRAPHITE_MOUNTS" 2>/dev/null) || return 1; return 0
+    fi
+    if [ -r /proc/self/mountinfo ]; then
+        MOUNT_FORMAT=mountinfo; MOUNT_TABLE=$(cat /proc/self/mountinfo 2>/dev/null) || return 1; return 0
+    fi
+    if [ -r /proc/self/mounts ]; then
+        MOUNT_FORMAT=mounts; MOUNT_TABLE=$(cat /proc/self/mounts 2>/dev/null) || return 1; return 0
+    fi
+    [ -r /proc/mounts ] || return 1
+    MOUNT_FORMAT=mounts; MOUNT_TABLE=$(cat /proc/mounts 2>/dev/null) || return 1
+}
+mount_resolve() {
+    _mp=$1
+    if command -v realpath >/dev/null 2>&1; then
+        _mr=$(realpath "$_mp" 2>/dev/null) && [ -n "$_mr" ] && { printf '%s\n' "$_mr"; return 0; }
+    fi
+    if command -v readlink >/dev/null 2>&1; then
+        _mr=$(readlink -f "$_mp" 2>/dev/null) && [ -n "$_mr" ] && { printf '%s\n' "$_mr"; return 0; }
+    fi
+    return 1
+}
+mount_rdev() {
+    [ -b "$1" ] || return 1
+    command -v stat >/dev/null 2>&1 || return 1
+    _sr=$(stat -c '%t:%T' "$1" 2>/dev/null) || return 1
+    case "$_sr" in *[!0-9a-fA-F:]*) return 1 ;; esac
+    printf '%s\n' "$_sr"
+}
+mount_source_is_root() {
+    _ms=$1
+    [ "$_ms" = "$ROOTDEV" ] && return 0
+    # Some recoveries expose the mounted block device only as /dev/root.  It
+    # is safer to classify that conventional alias as p20 than to write while
+    # its identity is ambiguous.
+    [ "$_ms" = /dev/root ] && return 0
+    [ -n "$ROOT_ALIAS" ] && [ "$_ms" = "$ROOT_ALIAS" ] && return 0
+    _msr=$(mount_resolve "$_ms" 2>/dev/null || true)
+    [ -n "$ROOT_REAL" ] && [ "$_msr" = "$ROOT_REAL" ] && return 0
+    if [ -n "$ROOT_RDEV" ] && [ -b "$_ms" ]; then
+        _mss=$(mount_rdev "$_ms" 2>/dev/null || true)
+        [ -n "$_mss" ] && [ "$_mss" = "$ROOT_RDEV" ] && return 0
+    fi
+    return 1
+}
+mount_decode_point() {
+    # Append a sentinel before command substitution so an escaped trailing
+    # newline is not stripped by the shell.
+    _md=$(printf '%s\nX' "$1" | awk 'NR==1 {gsub(/\\040/, " "); gsub(/\\011/, sprintf("%c", 9)); gsub(/\\012/, sprintf("%c", 10)); gsub(/\\134/, sprintf("%c", 92)); printf "%s", $0} NR==2 {printf "%s", $0}') || return 1
+    MOUNT_DECODED=${_md%X}
+}
+mount_collect_matches() {
+    _mout=$1
+    _mentries=$_mout.entries
+    rm -f "$_mout" "$_mentries" 2>/dev/null || return 1
+    : > "$_mout" || return 1
+    if [ "$MOUNT_FORMAT" = mountinfo ]; then
+        printf '%s\n' "$MOUNT_TABLE" | awk -v dev="$ROOT_SYSDEV" '$3==dev {print $5}' > "$_mout" || return 1
+    else
+        printf '%s\n' "$MOUNT_TABLE" | awk '{print $1 "\t" $2}' > "$_mentries" || return 1
+        _mtab=$(printf '\t')
+        while IFS="$_mtab" read -r _ms _mp; do
+            [ -n "$_ms" ] && [ -n "$_mp" ] || return 1
+            if mount_source_is_root "$_ms"; then printf '%s\n' "$_mp" >> "$_mout" || return 1; fi
+        done < "$_mentries" || return 1
+        rm -f "$_mentries" 2>/dev/null || return 1
+    fi
+}
+mount_validate_table() {
+    if [ "$MOUNT_FORMAT" = mountinfo ]; then
+        printf '%s\n' "$MOUNT_TABLE" | awk '
+          function esc(s, i, e) { for (i=1;i<=length(s);i++) if (substr(s,i,1)=="\\") {e=substr(s,i+1,3); if (e !~ /^(040|011|012|134)$/) return 0; i+=3} return 1 }
+          { dash=0; for (i=7;i<=NF;i++) if ($i=="-") {dash=i;break}
+            if (NF<10 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+:[0-9]+$/ || $4=="" || $5 !~ /^\// || $6=="" || !dash || dash+2>NF || !esc($4) || !esc($5) || !esc($(dash+1))) bad=1 }
+          END {exit (NR>0 && !bad) ? 0 : 1}'
+    else
+        printf '%s\n' "$MOUNT_TABLE" | awk '
+          function esc(s, i, e) { for (i=1;i<=length(s);i++) if (substr(s,i,1)=="\\") {e=substr(s,i+1,3); if (e !~ /^(040|011|012|134)$/) return 0; i+=3} return 1 }
+          { if (NF!=6 || $1=="" || ($1 ~ /^\/dev\/block\/[0-9]/ && $1 !~ /^\/dev\/block\/[0-9]+:[0-9]+$/) || $2 !~ /^\// || $3=="" || $4=="" || $5 !~ /^[0-9]+$/ || $6 !~ /^[0-9]+$/ || !esc($1) || !esc($2)) bad=1 }
+          END {exit (NR>0 && !bad) ? 0 : 1}'
+    fi
+}
+mount_preflight() {
+    mount_read_table || { ui_print 'ERROR: cannot read mount table; refusing write.'; return 1; }
+    [ -n "$MOUNT_TABLE" ] || { ui_print 'ERROR: mount table is empty; refusing write.'; return 1; }
+    mount_validate_table || {
+        ui_print 'ERROR: mount table cannot be parsed; refusing write.'
+        return 1
+    }
+    _sysdev_file=${GRAPHITE_SYS_BLOCK:-/sys/class/block}/mmcblk0p20/dev
+    [ -r "$_sysdev_file" ] || { ui_print 'ERROR: cannot identify p20; refusing write.'; return 1; }
+    _sysdev=$(cat "$_sysdev_file" 2>/dev/null) || { ui_print 'ERROR: cannot read p20 identity; refusing write.'; return 1; }
+    case "$_sysdev" in *[!0-9:]*|*:*:*|:*|*:|"") ui_print 'ERROR: invalid p20 identity; refusing write.'; return 1 ;; esac
+    ROOT_SYSDEV=$_sysdev
+    ROOT_ALIAS=/dev/block/$_sysdev
+    ROOT_REAL=$(mount_resolve "$ROOTDEV" 2>/dev/null || true)
+    ROOT_RDEV=$(mount_rdev "$ROOTDEV" 2>/dev/null || true)
+    _mwork=/tmp/graphite-mount-check.$$
+    mount_collect_matches "$_mwork" || { rm -f "$_mwork" "$_mwork.entries"; ui_print 'ERROR: cannot inspect mount table; refusing write.'; return 1; }
+    if [ -s "$_mwork" ]; then
+        while IFS= read -r _mp; do
+            mount_decode_point "$_mp" || { rm -f "$_mwork"; ui_print 'ERROR: cannot decode p20 mountpoint; refusing write.'; return 1; }
+            [ "$MOUNT_DECODED" = '/' ] || continue
+            rm -f "$_mwork"; ui_print 'ERROR: p20 is mounted at /; refusing write.'; return 1
+        done < "$_mwork"
+        while IFS= read -r _mp; do
+            mount_decode_point "$_mp" || { rm -f "$_mwork"; ui_print 'ERROR: cannot decode p20 mountpoint; refusing write.'; return 1; }
+            _mp_dec=$MOUNT_DECODED
+            ui_print "Unmounting p20 from $_mp_dec"
+            if ! umount "$_mp_dec" 2>/dev/null; then
+                # Busy is a hard stop: never detach a mount while open files
+                # could still access the filesystem.
+                rm -f "$_mwork"
+                ui_print "ERROR: cannot unmount p20 from $_mp (busy); refusing write."
+                return 1
+            fi
+        done < "$_mwork"
+        mount_read_table || { rm -f "$_mwork"; ui_print 'ERROR: cannot reread mount table; refusing write.'; return 1; }
+        [ -n "$MOUNT_TABLE" ] || { rm -f "$_mwork"; ui_print 'ERROR: mount table disappeared after unmount; refusing write.'; return 1; }
+        mount_validate_table || { rm -f "$_mwork"; ui_print 'ERROR: mount table cannot be parsed after unmount; refusing write.'; return 1; }
+        mount_collect_matches "$_mwork" || { rm -f "$_mwork" "$_mwork.entries"; ui_print 'ERROR: cannot verify p20 unmount; refusing write.'; return 1; }
+        [ ! -s "$_mwork" ] || { rm -f "$_mwork"; ui_print 'ERROR: p20 is still mounted; refusing write.'; return 1; }
+    fi
+    rm -f "$_mwork" "$_mwork.entries" 2>/dev/null || :
+    return 0
+}
+mount_guard() {
+    mount_read_table || { ui_print 'ERROR: cannot snapshot mounts before write; refusing write.'; return 1; }
+    [ -n "$MOUNT_TABLE" ] || { ui_print 'ERROR: empty mount snapshot; refusing write.'; return 1; }
+    mount_validate_table || { ui_print 'ERROR: malformed mount snapshot; refusing write.'; return 1; }
+    _sysdev_file=${GRAPHITE_SYS_BLOCK:-/sys/class/block}/mmcblk0p20/dev
+    [ -r "$_sysdev_file" ] || { ui_print 'ERROR: cannot identify p20 before write; refusing write.'; return 1; }
+    ROOT_SYSDEV=$(cat "$_sysdev_file" 2>/dev/null) || return 1
+    case "$ROOT_SYSDEV" in *[!0-9:]*|*:*:*|:*|*:|"") ui_print 'ERROR: invalid p20 identity before write; refusing write.'; return 1 ;; esac
+    _mwork=/tmp/graphite-mount-guard.$$
+    mount_collect_matches "$_mwork" || { rm -f "$_mwork" "$_mwork.entries"; ui_print 'ERROR: cannot form mount snapshot; refusing write.'; return 1; }
+    if [ -s "$_mwork" ]; then rm -f "$_mwork" "$_mwork.entries"; ui_print 'ERROR: p20 appeared before write; refusing write.'; return 1; fi
+    rm -f "$_mwork" "$_mwork.entries" || return 1
+}
+
+if [ "${GRAPHITE_MOUNT_CHECK_ONLY:-0}" = 1 ]; then
+    mount_preflight
+    exit $?
+fi
+
 [ -n "${UI_FD:-}" ] && [ -n "${ZIP:-}" ] || abort 'Invalid updater arguments.'
 [ -r "$ZIP" ] || abort 'ZIP is not readable.'
 command -v unzip >/dev/null 2>&1 || abort 'unzip is required.'
@@ -32,6 +185,7 @@ command -v gzip >/dev/null 2>&1 || abort 'gzip is required.'
 command -v sha256sum >/dev/null 2>&1 || abort 'sha256sum missing; refusing install.'
 command -v awk >/dev/null 2>&1 || abort 'awk missing; refusing install.'
 command -v mkfifo >/dev/null 2>&1 || abort 'mkfifo missing; refusing install.'
+command -v tee >/dev/null 2>&1 || abort 'tee missing; refusing install.'
 for entry in boot.img rootfs.img.gz manifest.txt; do
     unzip -l "$ZIP" 2>/dev/null | grep -q "[[:space:]]$entry\$" || abort "Missing ZIP entry: $entry"
 done
@@ -69,43 +223,70 @@ sectors=$(cat /sys/class/block/mmcblk0p20/size 2>/dev/null || true)
 is_uint "${sectors:-}" || abort 'Cannot determine p20 size.'
 ui_print "rootfs=$root_size p20_sectors=$sectors"
 awk -v bytes="$root_size" -v sectors="$sectors" 'BEGIN {exit !(bytes+0 > 0 && sectors+0 > 0 && int((bytes+511)/512) <= sectors+0)}' || abort 'rootfs image is larger than p20.'
-# Readback hashes whole 4 KiB blocks; a non-aligned image would include padding.
+# p20 is streamed in 4 KiB units, but all verification is truncated to the
+# manifest's exact byte count.  Use head when available; the second branch is
+# for busyboxes without `head -c`.
+exact_hash() {
+    _eh_file=$1; _eh_size=$2
+    _eh_full=$(( _eh_size / 4096 )); _eh_rem=$(( _eh_size % 4096 ))
+    if head -c 0 </dev/null >/dev/null 2>&1; then
+        _eh_blocks=$(( (_eh_size + 4095) / 4096 ))
+        dd if="$_eh_file" bs=4096 count="$_eh_blocks" 2>/dev/null | head -c "$_eh_size" | sha256sum | awk '{print $1}'
+    else
+        { dd if="$_eh_file" bs=4096 count="$_eh_full" 2>/dev/null
+          [ "$_eh_rem" -eq 0 ] || dd if="$_eh_file" bs=1 skip=$((_eh_full * 4096)) count="$_eh_rem" 2>/dev/null
+        } | sha256sum | awk '{print $1}'
+    fi
+}
+exact_read() {
+    _er_file=$1; _er_size=$2; _er_out=$3
+    _er_full=$(( _er_size / 4096 )); _er_rem=$(( _er_size % 4096 ))
+    if head -c 0 </dev/null >/dev/null 2>&1; then
+        _er_blocks=$(( (_er_size + 4095) / 4096 ))
+        dd if="$_er_file" bs=4096 count="$_er_blocks" 2>/dev/null | head -c "$_er_size" > "$_er_out"
+    else
+        { dd if="$_er_file" bs=4096 count="$_er_full" 2>/dev/null
+          [ "$_er_rem" -eq 0 ] || dd if="$_er_file" bs=1 skip=$((_er_full * 4096)) count="$_er_rem" 2>/dev/null
+        } > "$_er_out"
+    fi
+    [ "$(wc -c < "$_er_out" | tr -d ' ')" = "$_er_size" ]
+}
+# Refuse a non-aligned rootfs before any write; exact_hash still handles all
+# sizes so the readback contract is not accidentally changed later.
 awk -v bytes="$root_size" 'BEGIN {exit (bytes+0) % 4096 == 0 ? 0 : 1}' || abort 'rootfs size is not 4 KiB aligned; refusing install.'
-# The compressed payload hash was checked against the manifest above. `gzip -t`
-# additionally proves the stream is intact, so the decompressed bytes are
-# deterministic; a second full decompression just to hash them would double the
-# recovery window on a slow SD.
-ui_print 'Validating compressed rootfs...'
-FIFO=$TMP/payload.fifo
+# The manifest checksum above already proves the compressed bytes are the
+# intended ones; gzip -t additionally proves the stream is well-formed.  A
+# full raw pre-pass (decompress + length + raw hash) was removed: in this
+# recovery the FIFO/tee/wc path ran at ~20 KiB/s, turning an install into
+# hours.  The exact readback below still verifies the written partition.
+ui_print 'Checking compressed rootfs stream...'
+FIFO=$TMP/check.fifo
 rm -f "$FIFO"
 mkfifo "$FIFO" || abort 'Cannot create payload FIFO; refusing install.'
 unzip -p "$ZIP" rootfs.img.gz > "$FIFO" & producer=$!
-gzip -t < "$FIFO"; test_status=$?
+gzip -t < "$FIFO"; gz_status=$?
 wait "$producer"; producer_status=$?
 rm -f "$FIFO"
-[ "$test_status" -eq 0 ] && [ "$producer_status" -eq 0 ] || abort 'Compressed rootfs is invalid; nothing written.'
-if grep -q "^[^ ]* $ROOTDEV " /proc/mounts 2>/dev/null; then
-    mp=$(awk -v d="$ROOTDEV" '$1==d {print $2; exit}' /proc/mounts)
-    [ "$mp" != "/" ] || abort 'p20 is root; refusing write.'
-    ui_print "Unmounting p20 from $mp"
-    umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || abort "Cannot unmount $mp."
-    if grep -q "^[^ ]* $ROOTDEV " /proc/mounts 2>/dev/null; then
-        abort 'p20 is still mounted; refusing to write.'
-    fi
-fi
+[ "$gz_status" -eq 0 ] && [ "$producer_status" -eq 0 ] || abort 'Compressed rootfs is invalid; nothing written.'
+mount_preflight || abort 'p20 mount preflight failed; nothing was written.'
 
 ui_print 'Preflight checks passed.'
 BACKUP=/tmp/boot-backup.img
 if [ -d /external_sd ]; then BACKUP=/external_sd/graphite-boot-backup.img
 elif [ -d /sdcard ]; then BACKUP=/sdcard/graphite-boot-backup.img; fi
 ui_print "Saving current boot to $BACKUP"
+mount_guard || abort 'p20 mount race detected before p9 write; nothing was written.'
 dd if="$BOOTDEV" of="$BACKUP" bs=4096 || abort 'Boot backup failed.'
 [ -s "$BACKUP" ] || abort 'Boot backup is empty.'
 ui_print 'Writing boot partition.'
+mount_guard || abort 'p20 mount race detected before p9 write; refusing install.'
 dd if="$TMP/boot.img" of="$BOOTDEV" bs=4096 || abort 'Boot write failed.'
 sync || abort 'Sync after boot write failed.'
 
 ui_print 'Writing rootfs partition; do not interrupt power.'
+mount_guard || abort 'p20 mount race detected before p20 write; refusing install.'
+FIFO=$TMP/write.fifo
+rm -f "$FIFO"
 mkfifo "$FIFO" || abort 'Cannot create write FIFO.'
 unzip -p "$ZIP" rootfs.img.gz > "$FIFO" & producer=$!
 gzip -dc < "$FIFO" > "$ROOTDEV"; decode_status=$?
@@ -116,11 +297,10 @@ sync || abort 'Final sync failed.'
 
 ui_print 'Checking boot readback.'
 boot_blocks=$(awk -v n="$boot_size" 'BEGIN {printf "%.0f", int((n+4095)/4096)}')
-dd if="$BOOTDEV" bs=4096 count="$boot_blocks" 2>/dev/null > "$TMP/boot.readback" || abort 'Boot readback failed.'
+exact_read "$BOOTDEV" "$boot_size" "$TMP/boot.readback" || abort 'Boot readback failed.'
 cmp -s "$TMP/boot.img" "$TMP/boot.readback" || abort 'Boot readback mismatch.'
 ui_print 'Checking rootfs readback.'
-root_blocks=$(awk -v n="$root_size" 'BEGIN {printf "%.0f", int((n+4095)/4096)}')
-read_hash=$(dd if="$ROOTDEV" bs=4096 count="$root_blocks" 2>/dev/null | sha256sum | awk '{print $1}') || abort 'Rootfs readback failed.'
+read_hash=$(exact_hash "$ROOTDEV" "$root_size") || abort 'Rootfs readback failed.'
 [ "$read_hash" = "$ROOT_EXPECT" ] || abort 'Rootfs readback mismatch.'
 
 ui_print "Install complete. Boot backup: $BACKUP"

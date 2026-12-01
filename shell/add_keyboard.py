@@ -1,11 +1,11 @@
-p = r'.\shell\notes.html'
+p = r'D:\lg-test\shell\notes.html'
 s = open(p, encoding='utf-8').read()
 a = s.index('  <div class="kb">')
 b = s.index('  <nav class="dock">')
 s = s[:a] + '  <div class="kb" id="kb"></div>\n\n' + s[b:]
 open(p, 'w', encoding='utf-8', newline='\n').write(s)
 
-p = r'.\shell\shell.js'
+p = r'D:\lg-test\shell\shell.js'
 s = open(p, encoding='utf-8').read()
 a = s.index("  if (page === 'notes.html') {")
 b = s.rindex('})();')
@@ -81,7 +81,7 @@ new = r'''  if (page === 'notes.html') {
 s = s[:a] + new + s[b:]
 open(p, 'w', encoding='utf-8', newline='\n').write(s)
 
-p = r'.\shell\app.css'
+p = r'D:\lg-test\shell\app.css'
 s = open(p, encoding='utf-8').read()
 if '.key.on' not in s:
     s += '\n.key.on { border-color: #3fc8d0; color: #3fc8d0; }\n'

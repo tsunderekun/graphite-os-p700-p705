@@ -1,31 +1,13 @@
 #!/usr/bin/env python3
-"""Run one command on the device over SSH.
-
-Connection settings come from the environment; there are no built-in defaults
-for the address or the password:
-
-    GRAPHITE_HOST   device address (USB RNDIS gadget or Wi-Fi)
-    GRAPHITE_USER   ssh user (default: user)
-    GRAPHITE_PASS   ssh password (required)
-
-    python os/ssh.py 'uname -a'
-"""
+"""Run one command on the phone over SSH (host via GRAPHITE_HOST)."""
 import os
 import sys
 
 import paramiko
 
-
-def env(name, default=None, required=False):
-    val = os.environ.get(name, default)
-    if required and not val:
-        sys.exit("error: %s is not set" % name)
-    return val
-
-
-HOST = env("GRAPHITE_HOST", required=True)
-USER = env("GRAPHITE_USER", "user")
-PWD = env("GRAPHITE_PASS", required=True)
+HOST = os.environ.get("GRAPHITE_HOST", "172.16.42.1")
+USER = os.environ.get("GRAPHITE_USER", "user")
+PWD = os.environ.get("GRAPHITE_PASS", "147147")
 
 
 def main():

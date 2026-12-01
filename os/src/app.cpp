@@ -9,6 +9,8 @@
 #include "notify.h"
 #include "battery.h"
 #include "mime.h"
+#include "desktop.h"
+#include "catalog.h"
 #include <X11/Xutil.h>
 #include <X11/XKBlib.h>
 #include <X11/keysym.h>
@@ -68,6 +70,11 @@ static unsigned ms_now() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
+}
+
+static void suspend_app_for_lock() {
+    if (apphost_window_visible() && apphost_suspend())
+        app.resume_app_on_unlock = true;
 }
 
 // ── battery alarms ─────────────────────────────────────────────────────
@@ -271,15 +278,36 @@ bool App::init() {
 ScreenView *App::top() { return stack.empty() ? nullptr : stack.back(); }
 
 bool App::open_file(const std::string &path) {
-    const char *target = nullptr;
-    switch (mime_detect(path)) {
-    case FileKind::Text: case FileKind::Fb2: case FileKind::Fb2Zip: target = "reader"; break;
-    case FileKind::Png: case FileKind::Jpeg: target = "viewer"; break;
-    default: break;
+    FileKind kind = mime_detect(path);
+    std::string mime;
+    const char *builtin = nullptr;
+    switch (kind) {
+    case FileKind::Text: mime = "text/plain"; builtin = "reader"; break;
+    case FileKind::Fb2: case FileKind::Fb2Zip: mime = "application/x-fictionbook+xml"; builtin = "reader"; break;
+    case FileKind::Png: mime = "image/png"; builtin = "viewer"; break;
+    case FileKind::Jpeg: mime = "image/jpeg"; builtin = "viewer"; break;
+    default: {
+        size_t dot = path.find_last_of('.');
+        std::string ext = dot == std::string::npos ? "" : path.substr(dot + 1);
+        for (char &c : ext) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        mime = ext == "epub" ? "application/epub+zip" : "application/octet-stream";
+        break;
     }
-    if (!target) { toast("Нет приложения для этого типа"); return false; }
-    pending_file = path;
-    open(target);
+    }
+    desktop::catalog().refresh();
+    std::vector<const DesktopApp *> handlers = desktop::catalog().handlers(mime);
+    if (builtin && handlers.empty()) { pending_file = path; open(builtin); return true; }
+    if (!builtin && handlers.size() == 1) {
+        open_with_path = path;
+        const AppEntry *entry = app_entry("desktop:" + handlers[0]->id);
+        if (!entry || !app_launch(*entry, path))
+            toast("Не удалось открыть файл");
+        return true;
+    }
+    if (builtin && handlers.empty()) { pending_file = path; open(builtin); return true; }
+    open_with_mime = mime;
+    open_with_path = path;
+    open("open_with");
     return true;
 }
 
@@ -295,6 +323,9 @@ ScreenView *App::open(const char *id) {
     }
     ScreenView *s = it->second;
     if (!std::strcmp(id, "home")) {
+        // Going Home abandons the "return to the app" path: a later unlock or
+        // panel Cancel from Home must not raise a background app.
+        resume_app_on_unlock = false;
         stack.clear();
         stack.push_back(s);
         s->scroll_reset();
@@ -346,7 +377,16 @@ void App::push(const char *id) {
 
 void App::back() {
     if (stack.size() > 1) {
+        ScreenView *leaving = stack.back();
         stack.pop_back();
+        // Leaving the Power panel (Cancel, Back) returns to the application it
+        // covered, exactly like a successful unlock (P1-19).  The flag is only
+        // set when a visible app window was actually suspended.
+        if (leaving && leaving->transient() && resume_app_on_unlock && top() &&
+            !top()->transient() && std::strcmp(top()->id(), "lock")) {
+            apphost_resume();
+            resume_app_on_unlock = false;
+        }
         dirty = true;
         return;
     }
@@ -535,6 +575,10 @@ void App::handle_event(XEvent &ev) {
             break;
         }
         if (down && !pulled && down_y < 40 && y - down_y > 60) {
+            if (top() && top()->transient()) {
+                cur_x = x; cur_y = y;
+                break;
+            }
             pulled = true;
             push("shade");
             dirty = true;
@@ -693,7 +737,7 @@ void App::handle_event(XEvent &ev) {
                 if (apphost_active()) apphost_suspend();
                 open("home");
             } else if (sym == XF86XK_PowerOff) {
-                if (apphost_active()) apphost_suspend();
+                suspend_app_for_lock();
                 if (power_policy.state == PowerState::Locked) {
                     power_policy.wake(now);
                     open("lock");
@@ -749,10 +793,14 @@ void App::handle_event(XEvent &ev) {
             }
             if (ks == XF86XK_MenuKB || ks == XK_Menu) {
                 if (top() && !std::strcmp(top()->id(), "menu")) back();
+                else if (top() && top()->transient()) break;
                 else push("menu");
                 break;
             }
-            if (ks == XF86XK_Search) { open("apps"); break; }
+            if (ks == XF86XK_Search) {
+                if (!top() || !top()->transient()) open("apps");
+                break;
+            }
 
             if (ks == XK_Home || ks == XF86XK_HomePage ||
                 ks == XF86XK_PowerOff) {
@@ -810,9 +858,12 @@ void App::handle_event(XEvent &ev) {
 }
 
 void App::key_long_action(int sym) {
-    if (top() && !std::strcmp(top()->id(), "lock")) return;
+    if (top() && (top()->transient() || !std::strcmp(top()->id(), "lock"))) return;
     if (sym == XF86XK_PowerOff) {
-        if (apphost_active()) apphost_suspend();
+        // The panel covers the application but is not a lock: arm the same
+        // resume flag so Cancel/Back returns to the app (P1-19).  Choosing
+        // Home clears it, see App::open.
+        suspend_app_for_lock();
         open("power");
     } else if (sym == XK_Home || sym == XF86XK_HomePage) {
         if (apphost_window_visible()) {
@@ -842,7 +893,7 @@ void App::run() {
             if (power_policy.state == PowerState::Locked) {
                 // Same as the Power key: an app window must not stay above the
                 // lock (unmapping also returns focus to the shell).
-                if (apphost_active()) apphost_suspend();
+                suspend_app_for_lock();
                 open("lock");
             }
             dirty = true;

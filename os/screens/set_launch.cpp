@@ -95,8 +95,12 @@ struct SetLaunch : ScreenView {
         nox = mode == "player" || mode == "nox";
 
         const char *dpy = std::getenv("DISPLAY");
-        session = (dpy && *dpy) ? std::string("оболочка · X ") + dpy
-                                : "оболочка · X нет";
+        // Live session facts: the display this shell is talking to and the depth
+        // the X connection actually reports (app.depth from DefaultDepth).
+        session = (dpy && *dpy)
+                      ? std::string("оболочка · X ") + dpy + " · " +
+                            std::to_string(app.depth) + " bpp"
+                      : "оболочка · X нет";
 
         std::string xp = pids_named("X", "Xorg", "Xvfb");
         std::string sp = pids_named("graphite-shell", "graphite-host");
@@ -141,7 +145,10 @@ struct SetLaunch : ScreenView {
         y = kv(g, y, "PID", procs);
         y = kv(g, y, "UPTIME", uptime);
         y = kv(g, y, "ЕСЛИ X УПАЛ", "через 20 с плеер · свой выбор");
-        y = kv(g, y, "X-СЕРВЕР", "X :0 · 16 bpp · Rotate UD");
+        // Device X configuration (xorg.conf.d/10-fbdev.conf: :0, Depth 16,
+        // Rotate UD), not a live reading — the key says so, and the live display
+        // and depth are in СЕССИЯ above.
+        y = kv(g, y, "X · КОНФИГУРАЦИЯ", "X :0 · 16 bpp · Rotate UD");
         y = kv(g, y, "СЕССИЯ · СКРИПТ", "session-shell · X + fbpan-ng");
         y = kv(g, y, "ФАЙЛ", "/etc/lgtest-mode");
 

@@ -56,6 +56,63 @@ if [ -n "$BTN" ]; then
     fi
 fi
 
+# ---- UTF-8 locale -------------------------------------------------------
+# Without LANG the session is POSIX: terminals, sort and external X11 clients
+# fall back to ASCII. Export a UTF-8 locale for the shell and everything it
+# starts, but never override a LANG the caller already set. LC_ALL is not
+# exported on purpose: it would override per-category choices.
+case "${LANG:-}" in
+    '' | C | POSIX | c | posix)
+        LOC=
+        if command -v locale >/dev/null 2>&1; then
+            for CAND in ru_RU.UTF-8 ru_RU.utf8 ru_UA.UTF-8 ru_UA.utf8 C.UTF-8 en_US.UTF-8; do
+                if [ "$(LC_ALL=$CAND locale charmap 2>/dev/null)" = UTF-8 ]; then
+                    LOC=$CAND
+                    break
+                fi
+            done
+        else
+            # musl has C.UTF-8 built in even when locale(1) is not installed.
+            LOC=C.UTF-8
+            echo "locale: locale(1) missing, assuming C.UTF-8" >>"$LOG"
+        fi
+        if [ -n "$LOC" ]; then
+            export LANG="$LOC" LC_CTYPE="$LOC"
+            echo "locale: LANG=$LANG LC_CTYPE=$LC_CTYPE" >>"$LOG"
+        else
+            echo "locale: no UTF-8 locale found, keeping ${LANG:-POSIX}" >>"$LOG"
+        fi
+        ;;
+esac
+
+# ---- saved CPU governor -------------------------------------------------
+# Apply governor= from settings only when the kernel lists it. A value saved
+# on another kernel must not be written blindly.
+GOV_SAVED=$(sed -n 's/^governor=\(.*\)$/\1/p' /etc/lgtest-settings 2>/dev/null | head -n 1)
+if [ -n "$GOV_SAVED" ]; then
+    GOV_AVAIL=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors 2>/dev/null)
+    case " $GOV_AVAIL " in
+        *" $GOV_SAVED "*)
+            GOV_NOW=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)
+            if [ "$GOV_NOW" != "$GOV_SAVED" ]; then
+                for NODE in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor; do
+                    [ -e "$NODE" ] || continue
+                    echo "$GOV_SAVED" >"$NODE" 2>/dev/null
+                done
+                GOV_NOW=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)
+                if [ "$GOV_NOW" = "$GOV_SAVED" ]; then
+                    echo "governor: $GOV_SAVED applied" >>"$LOG"
+                else
+                    echo "governor: $GOV_SAVED write failed (now ${GOV_NOW:-?})" >>"$LOG"
+                fi
+            fi
+            ;;
+        *)
+            echo "governor: saved '$GOV_SAVED' not in available list, skip" >>"$LOG"
+            ;;
+    esac
+fi
+
 # clean leftovers from a previous session
 killall graphite-shell 2>/dev/null
 killall fbpan-ng 2>/dev/null

@@ -1,0 +1,4 @@
+# Kernels 3.4 with CONFIG_FW_LOADER_USER_HELPER need a userspace helper that
+# feeds firmware requests through /sys/class/firmware/*. systemd-udev dropped
+# that helper, so ship a minimal one.
+SUBSYSTEM=="firmware", ACTION=="add", RUN+="/usr/local/libexec/load-firmware"

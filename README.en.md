@@ -4,8 +4,8 @@
 
 Graphite shell is a full-screen Xlib interface for the LG Optimus L7 running Linux. The idea is to give an old phone a small, practical job: play music, browse files and notes, and see how much interface fits into a 480×800 display and 512 MB of RAM.
 
-Version **0.1.0** is the first public release: built and tested on the P705
-(`u0`), installed from a recovery ZIP. [Install](docs/en/release.md) ·
+Version **0.2.1** is built and tested on the P705 (`u0`) and installed from a
+recovery ZIP. [Install](docs/en/release.md) ·
 [Rollback](docs/en/rollback.md) · [Releases](../../releases).
 
 ## Screenshots
@@ -17,7 +17,20 @@ Version **0.1.0** is the first public release: built and tested on the P705
 | ![Notes](docs/assets/r-notes.png) | ![Player](docs/assets/r-player.png) | ![Terminal](docs/assets/r-terminal.png) |
 | ![Lock](docs/assets/r-lock.png) | ![Power](docs/assets/r-power.png) | ![Keyboard](docs/assets/r-keyboard.png) |
 
-## What is in 0.1.0
+## What is in 0.2.1
+
+- HTTPS verifies certificates again: the public CAs are in the image, and
+  notes, pins and reader position can be saved — `~/.config` belongs to the
+  user.
+- Unlocking clears the Power panel, menu, tasks and shade and returns to the
+  app that was on screen; nothing opens over the Power panel, and its Cancel
+  returns to the app.
+- PIN fail-closed: a damaged PIN store shows "access closed" and keys, taps and
+  swipes cannot bypass it.
+- The installer checks the manifest SHA-256 and `gzip -t`, writes as a stream
+  and reads back exactly, without a 2.8 GB copy in `/tmp`.
+
+## What was in 0.1.0
 
 - Install and rollback from a single ZIP; the installer checks model, sizes
   and SHA-256 and reads p9/p20 back.
@@ -59,7 +72,7 @@ Telephony (SIM and calls), camera, video, GPU acceleration, Bluetooth and GPS ar
 
 ## Installation
 
-The release installs from a recovery ZIP: copy `graphite-p705-0.1.0.zip` to
+The release installs from a recovery ZIP: copy `graphite-p705-0.2.1.zip` to
 the microSD, CWM → install zip, reboot. The installer saves the current boot,
 checks sizes and SHA-256 and reads both partitions back. On first boot set up
 Wi-Fi, then open Access, change the temporary password and enable Dropbear.

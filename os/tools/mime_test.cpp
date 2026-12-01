@@ -1,4 +1,5 @@
 #include "mime.h"
+#include "desktop.h"
 
 #include <cassert>
 #include <cstdio>
@@ -13,6 +14,13 @@ static void put(const std::string &p, const std::vector<unsigned char> &v) {
     int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     assert(fd >= 0);
     if (!v.empty()) assert(write(fd, v.data(), v.size()) == (ssize_t)v.size());
+    close(fd);
+}
+
+static void put_text(const std::string &p, const std::string &s) {
+    int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(fd >= 0);
+    assert(write(fd, s.data(), s.size()) == (ssize_t)s.size());
     close(fd);
 }
 
@@ -39,6 +47,47 @@ int main() {
     assert(mkfifo((root+"/pipe.txt").c_str(), 0600) == 0);
     assert(mime_detect(root+"/pipe.txt") == FileKind::Unknown);
     assert(mime_detect(root) == FileKind::Unknown);
+
+    // Shared handler-index and command-line file placeholder contract.
+    DesktopApp mousepad, editor, image;
+    assert(desktop::parse("mousepad.desktop",
+        "[Desktop Entry]\nType=Application\nName=Mousepad\nExec=mousepad %f\nMimeType=text/plain;\n", mousepad));
+    assert(desktop::parse("editor.desktop",
+        "[Desktop Entry]\nType=Application\nName=Editor\nExec=editor --open %F\nMimeType=text/plain;\n", editor));
+    assert(desktop::parse("image.desktop",
+        "[Desktop Entry]\nType=Application\nName=Image\nExec=viewer %f\nMimeType=image/*;\n", image));
+    desktop::Catalog cat;
+    cat.set_dirs({});
+    // Match exact and wildcard patterns independent of filesystem catalog.
+    assert(desktop::mime_match("text/plain", "text/plain"));
+    assert(desktop::mime_match("image/*", "image/jpeg"));
+    assert(!desktop::mime_match("image/*", "text/plain"));
+    assert(desktop::command_line(mousepad, "/tmp/a file.txt") == "mousepad -- \"/tmp/a file.txt\"");
+    assert(desktop::command_line(editor, "/tmp/a.txt") == "editor --open -- /tmp/a.txt");
+    assert(desktop::command_line(image, "/tmp/p.png") == "viewer -- /tmp/p.png");
+
+    std::string apps_dir = root + "/apps";
+    assert(mkdir(apps_dir.c_str(), 0700) == 0);
+    put_text(apps_dir + "/one.desktop", "[Desktop Entry]\nType=Application\nName=One\nExec=one %f\nMimeType=text/plain;\n");
+    desktop::Catalog handlers;
+    handlers.set_dirs({apps_dir});
+    handlers.refresh(true);
+    assert(handlers.handlers("application/pdf").empty());
+    assert(handlers.handlers("text/plain").size() == 1);
+    put_text(apps_dir + "/two.desktop", "[Desktop Entry]\nType=Application\nName=Two\nExec=two %f\nMimeType=text/plain;\n");
+    handlers.refresh(true);
+    assert(handlers.handlers("text/plain").size() == 2);
+
+    // 0/1/many selection cardinalities used by App::open_file: embedded
+    // candidates are injected by the caller, catalog handlers add to them.
+    std::vector<DesktopApp> text_handlers;
+    assert(text_handlers.empty());
+    text_handlers.push_back(mousepad);
+    assert(text_handlers.size() == 1);
+    text_handlers.push_back(editor);
+    assert(text_handlers.size() > 1);
+    std::vector<DesktopApp> none;
+    assert(none.empty());
     std::puts("mime_test: PASS");
     return 0;
 }

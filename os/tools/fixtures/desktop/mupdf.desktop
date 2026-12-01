@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=MuPDF
+Exec=mupdf %U
+Icon=mupdf
+Terminal=false
+MimeType=application/pdf;

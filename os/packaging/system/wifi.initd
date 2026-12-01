@@ -10,7 +10,10 @@
 # keeps working in the background.
 #
 # start() is a no-op when /etc/lgtest-settings contains wifi=0 (written by the
-# network screen), so "Wi-Fi off" survives a reboot.
+# network screen), so "Wi-Fi off" survives a reboot. Airplane mode has
+# priority over that key: with airplane=1 the radio nodes are blocked again
+# (the rfkill OpenRC service may have unblocked them), wpa_state=AIRPLANE is
+# published for the UI and the supervisor is not started — see P1-3.
 #
 # stop() tears the stack down for `rc-service wifi stop` (the screen's
 # Wi-Fi switch): DHCP client, supplicant, link down, address flushed. The
@@ -29,11 +32,33 @@ statefile="/run/wifi-supervisor.state"
 
 depend() {
 	need localmount
-	after networkmanager routewrangler
+	# rfkill (postmarketOS/Alpine OpenRC) runs `rfkill unblock all` at boot.
+	# Inside one runlevel this ordering puts the airplane block after it; the
+	# supervisor/prewarm code blocks the nodes again anyway.
+	after networkmanager routewrangler rfkill
 	before local
 }
 
 start() {
+	# Airplane mode wins over both wifi=1 and wifi=0: do not start the stack,
+	# re-block the radio (rfkill service!) and publish AIRPLANE for the shade.
+	# wifi is registered in boot and default; mark_service_stopped makes the
+	# default runlevel start it again after rfkill (same runlevel, depend
+	# after rfkill), so a late rfkill restore cannot cancel the mode.
+	airplane_setting=$(sed -n 's/^airplane=//p' /etc/lgtest-settings 2>/dev/null | head -n 1)
+	if [ "$airplane_setting" = "1" ]; then
+		ebegin "Airplane mode: Wi-Fi stays off"
+		if [ -x "$command" ]; then
+			"$command" --airplane-park
+		else
+			einfo "$command not found; radio was not blocked"
+		fi
+		if command -v mark_service_stopped >/dev/null 2>&1; then
+			mark_service_stopped
+		fi
+		eend 0
+		return 0
+	fi
 	# The network screen stores wifi=0/1; honour it so "off" survives a reboot.
 	# Mark the service stopped: returning 0 without doing anything made OpenRC
 	# treat it as started, and a later `rc-service wifi start` was ignored

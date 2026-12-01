@@ -18,6 +18,7 @@
 #include "screens.h"
 #include "files_search.h"
 #include "mime.h"
+#include "desktop.h"
 
 #include <X11/keysym.h>
 #include <X11/XF86keysym.h>
@@ -117,14 +118,6 @@ unsigned shifted_cp(unsigned long ks, unsigned cp, bool shift_hint) {
 }
 
 // ---------------------------------------------------------------- names/paths
-const char *handler_name(FileKind kind) {
-    switch (kind) {
-    case FileKind::Text: case FileKind::Fb2: case FileKind::Fb2Zip: return "reader";
-    case FileKind::Png: case FileKind::Jpeg: return "viewer";
-    default: return nullptr;
-    }
-}
-
 bool is_dot_name(const std::string &n) { return !n.empty() && n[0] == '.'; }
 
 std::string norm_dir(std::string p) {
@@ -352,6 +345,7 @@ struct Files : ScreenView {
     bool shift_held = false;
     bool cut = false;
     bool filtering = false;
+    bool filter_kbd = true;   // the filter's on-screen keyboard is shown
     TextField filter_field{120};
     bool recursive_search = false;
     uint64_t search_generation = 0;
@@ -545,7 +539,10 @@ struct Files : ScreenView {
         });
     }
 
-    int rows_visible() const { return filtering ? 7 : selecting ? ROWS_SELECT : ROWS_NORMAL; }
+    int rows_visible() const {
+        if (filtering) return filter_kbd ? 7 : ROWS_NORMAL;
+        return selecting ? ROWS_SELECT : ROWS_NORMAL;
+    }
     void update_search() {
         ++search_generation; search.reset(); search_result = files_search::Result();
         if (filtering && recursive_search && filter_field.text().size() >= 2) {
@@ -591,7 +588,7 @@ struct Files : ScreenView {
             return;
         }
         path = norm_dir(np);
-        filter_field.clear(); filtering = false; recursive_search = false;
+        filter_field.clear(); filtering = false; filter_kbd = true; recursive_search = false;
         hist.push_back(old);
         scroll = 0;
         selecting = false;
@@ -615,7 +612,7 @@ struct Files : ScreenView {
             return;
         }
         path = norm_dir(np);
-        filter_field.clear(); filtering = false; recursive_search = false;
+        filter_field.clear(); filtering = false; filter_kbd = true; recursive_search = false;
         (void)old;
         scroll = 0;
         selecting = false;
@@ -1297,12 +1294,13 @@ struct Files : ScreenView {
         props_free = free_str.empty() ? free_at(path) : free_str;
         if (props_folder || S_ISDIR(st.st_mode)) {
             props_open = "—";
-        } else if (handler_name(mime_detect(props_path))) {
-            props_open = std::strcmp(handler_name(mime_detect(props_path)), "viewer") == 0
-                             ? "Просмотрщик" : "Читалка";
-            props_text = true;
         } else if (!props_folder && props_type != "Папка") {
-            props_open = "Нет приложения";
+            FileKind k = mime_detect(props_path);
+            if (k == FileKind::Text || k == FileKind::Fb2 || k == FileKind::Fb2Zip || k == FileKind::Png || k == FileKind::Jpeg) {
+                props_open = "Открыть с помощью"; props_text = true;
+            } else {
+                props_open = "Нет приложения"; props_text = true;
+            }
         }
         modal = M_PROPS;
     }
@@ -1391,11 +1389,21 @@ struct Files : ScreenView {
         icon(g, "back", 15, hy + 21, 22, theme.fg);
         if (filtering) {
             g.rect(60, hy + 8, 180, 48, theme.surf2); g.frame(60, hy + 8, 180, 48, theme.line2);
-            g.text(68, hy + 24, filter_field.text().empty() ? "Фильтр…" : filter_field.text(), 14,
-                   filter_field.text().empty() ? theme.dim : theme.fg);
+            const std::string &q = filter_field.text();
+            g.text(68, hy + 24, q.empty() ? "Фильтр…" : g.fit(q, 14, 156), 14,
+                   q.empty() ? theme.dim : theme.fg);
+            // The caret makes Home/End/arrows observable; the keyboard's
+            // visible edit keys act on this position, not on a hidden one.
+            if (!q.empty()) {
+                int cx = 68 + g.textw(q.substr(0, filter_field.caret()), 14);
+                if (cx + 4 <= 232) g.rect(cx + 1, hy + 25, 2, 14, theme.accent);
+            }
             g.rect(242,hy+8,124,48,theme.surf2); g.frame(242,hy+8,124,48,theme.line2);
             g.text(304,hy+24,g.fit(recursive_search?"В подпапках":"Эта папка",11,110),11,recursive_search?theme.accent:theme.fg,TF_CENTER);
             g.text(382, hy + 22, "×", 18, theme.dim, TF_CENTER);
+            // The menu corner stays visible (and tappable) while filtering:
+            // a control that cannot be seen must not be the only way in.
+            g.text(446, hy + 18, "···", 20, theme.dim, TF_CENTER);
         } else {
             g.text(60, hy + 10, "Файлы", 24, theme.fg, TF_LIGHT);
             g.text(60, hy + 40, g.fit(crumb_path(), 11, 250), 11, theme.dim);
@@ -1478,7 +1486,9 @@ struct Files : ScreenView {
         }
 
         if (total == 1 && modal == M_NONE) {
-            const char *t = err.empty() ? "Папка пуста" : err.c_str();
+            const char *t = !err.empty() ? err.c_str()
+                          : filter_field.text().empty() ? "Папка пуста"
+                                                        : "Ничего не найдено";
             g.text(240, 240, t, 15, theme.dim, TF_CENTER);
         }
     }
@@ -1655,7 +1665,7 @@ struct Files : ScreenView {
         ui_bg(g);
         draw_header(g);
         draw_rows(g);
-        if (filtering && modal == M_NONE) keyboard.draw(g);
+        if (filtering && modal == M_NONE && filter_kbd) keyboard.draw(g);
         else draw_footer(g);
         if (selecting) draw_select_bar(g);
         if (menu_open) draw_menu(g);
@@ -1701,9 +1711,7 @@ struct Files : ScreenView {
             if (props_text && hit(x, y, 260, 560, 180, 48)) {
                 std::string p = props_path;
                 modal = M_NONE;
-                const char *target = handler_name(mime_detect(p));
-                if (target) { app.pending_file = p; app.open(target); }
-                else app.toast("Нет приложения для этого типа");
+                app.open_file(p);
                 return;
             }
             return;
@@ -1773,14 +1781,33 @@ struct Files : ScreenView {
             else if (x >= 400) select_all_toggle();
             return;
         }
-        if (filtering && x >= 368 && x < 414) { filter_field.clear(); scroll=0; update_search(); return; }
-        if (filtering && x >= 242 && x < 366) { recursive_search=!recursive_search; scroll=0; update_search(); return; }
-        if (filtering && x >= 60 && x < 240) return;
         if (x < 64) {
             app.open("home");
-        } else if (x >= 64 && x < 300) {
-            filtering = true; filter_field.clear(); scroll = 0;
-        } else if (x >= (filtering ? 324 : 300) && x < 370) {
+            return;
+        }
+        if (filtering) {
+            // Only the controls actually drawn in this header answer taps;
+            // the hidden sort/hidden/menu zones must stay inert.
+            if (x < 240) { filter_kbd = true; return; }             // filter field
+            if (x < 366) {                                          // folder scope
+                recursive_search = !recursive_search;
+                scroll = 0;
+                update_search();
+                return;
+            }
+            if (x < 414) {                                          // clear query
+                filter_field.clear();
+                filter_kbd = true;
+                scroll = 0;
+                update_search();
+                return;
+            }
+            if (x >= 428) menu_open = true;                         // visible "···"
+            return;
+        }
+        if (x < 300) {
+            filtering = true; filter_kbd = true; filter_field.clear(); scroll = 0;
+        } else if (x >= 300 && x < 370) {
             sort_mode = (sort_mode + 1) % 3;
             resort();
             app.toast((std::string("Сортировка: ") + sort_short(sort_mode)).c_str(),
@@ -1825,16 +1852,31 @@ struct Files : ScreenView {
             ui_tap_modal(x, y);
             return true;
         }
-        if (filtering && y >= 512) {
-            InputEvent e=keyboard.hit(x,y);
-            if(e.action==InputAction::Character) filter_field.insert(e.codepoint);
-            else if(e.action==InputAction::Space) filter_field.insert(' ');
-            else if(e.action==InputAction::Backspace) filter_field.backspace();
-            else if(e.action==InputAction::Cancel) { filtering=false; recursive_search=false; search.reset(); ++search_generation; }
-            scroll=0; update_search(); return true;
-        }
+        // The top visible layer gets the touch first: the action sheet is
+        // drawn over the filter keyboard and covers the same rows.
         if (menu_open) {
             ui_tap_menu(x, y);
+            return true;
+        }
+        if (filtering && filter_kbd && y >= 512) {
+            InputEvent e = keyboard.hit(x, y);
+            switch (e.action) {
+            case InputAction::Character: filter_field.insert(e.codepoint); break;
+            case InputAction::Space: filter_field.insert(' '); break;
+            case InputAction::Backspace: filter_field.backspace(); break;
+            case InputAction::DeleteForward: filter_field.erase_forward(); break;
+            case InputAction::Left: filter_field.left(); break;
+            case InputAction::Right: filter_field.right(); break;
+            case InputAction::Home: filter_field.home(); break;
+            case InputAction::End: filter_field.end(); break;
+            case InputAction::Enter:   // ОК: the filter stays, the keyboard folds
+            case InputAction::Cancel:  // ОТМЕНА / BACK: same, nothing is lost
+                filter_kbd = false;
+                return true;
+            default: break;
+            }
+            scroll = 0;
+            update_search();
             return true;
         }
         if (y >= 32 && y < 96) {
@@ -1889,9 +1931,7 @@ struct Files : ScreenView {
             enter(e.name);
         } else {
             std::string p = join_path(path, e.name);
-            const char *target = handler_name(mime_detect(p));
-            if (target) { app.pending_file = p; app.open(target); }
-            else app.toast("Нет приложения для этого типа");
+            app.open_file(p);
         }
         return true;
     }

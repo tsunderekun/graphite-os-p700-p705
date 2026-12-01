@@ -12,6 +12,10 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
+// Label table lives in src/theme.cpp together with the accent ids; keep one
+// source of truth (red is not a shipped accent anymore).
+const char *accent_label(const char *id);
+
 namespace {
 
 bool hit(int x, int y, int rx, int ry, int rw, int rh) {
@@ -211,13 +215,10 @@ int count_desktop() {
 }
 
 const char *accent_name() {
-    const std::string a = cfg.get("accent", "");
-    if (a.empty() || a == "turquoise") return "Бирюза";
-    if (a == "amber") return "Янтарь";
-    if (a == "blue") return "Синий";
-    if (a == "green") return "Зелёный";
-    if (a == "red") return "Красный";
-    return "Бирюза";
+    std::string a = cfg.get("accent", "");
+    if (a.empty() || a == "red") a = "turquoise";
+    const char *lab = accent_label(a.c_str());
+    return (lab && *lab) ? lab : accent_label("turquoise");
 }
 
 int read_brightness() {

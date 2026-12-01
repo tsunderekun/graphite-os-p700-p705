@@ -100,7 +100,7 @@ static void test_scan() {
         "          Cell 01 - Address: 50:FF:20:8D:55:92\n"
         "                    Quality=62/70  Signal level=-48 dBm\n"
         "                    Encryption key:on\n"
-        "                    ESSID:\"test-net\"\n"
+        "                    ESSID:\"/dev/kunetska/keenetic\"\n"
         "                    IE: IEEE 802.11i/WPA2 Version 1\n"
         "                        Authentication Suites (1) : PSK\n"
         "          Cell 02 - Address: 00:11:22:33:44:55\n"
@@ -114,10 +114,10 @@ static void test_scan() {
         "          Cell 04 - Address: 00:11:22:33:44:77\n"
         "                    Signal level=-75 dBm\n"
         "                    Encryption key:on\n"
-        "                    ESSID:\"test-net\"\n";
+        "                    ESSID:\"/dev/kunetska/keenetic\"\n";
     std::vector<ScanEntry> v = parse_scan(text);
     CHECK(v.size() == 2);
-    CHECK(same(v[0].ssid, "test-net"));
+    CHECK(same(v[0].ssid, "/dev/kunetska/keenetic"));
     CHECK(v[0].has_level && v[0].level == -48);
     CHECK(v[0].security == Security::Wpa2Psk);
     CHECK(same(v[1].ssid, "FreeCity"));
@@ -130,7 +130,7 @@ static void test_scan() {
 static void test_saved_and_status() {
     std::string nets =
         "network id / ssid / bssid / flags\n"
-        "0\ttest-net\tany\t[CURRENT]\n"
+        "0\t/dev/kunetska/keenetic\tany\t[CURRENT]\n"
         "1\tNeighbor\tany\t[DISABLED]\n"
         "2\tTemp\tany\t[TEMP-DISABLED]\n";
     std::vector<SavedNetwork> v = parse_list_networks(nets);

@@ -1,0 +1,215 @@
+#!/sbin/openrc-run
+# session — the one graphical session of the device.
+#
+# Replaces /etc/local.d/zz-mode.start. That script ended with `exec`, so the
+# `local` service never finished: it stayed in "starting" for the whole boot,
+# held the openrc lock (login printed "Call to flock failed") and there was no
+# way to stop or restart the session. Here the session runs under
+# start-stop-daemon with a pidfile, so `rc-status`, `rc-service session
+# status|stop|restart` all work.
+#
+# Mode is read from /etc/lgtest-mode at every start (shell -> X + graphite
+# shell, desktop -> openbox, anything else -> fb player) and exported to
+# /usr/local/bin/session-run, which owns the mode-specific start and the
+# wait-anchor loop. See session-run.sh for the details.
+#
+# Ordering: the old session started inside `local` (boot runlevel) after wifi.
+# This service keeps that order with `after wifi` and `after local`; install.sh
+# adds it to boot and default, the same belt-and-braces as wifi, because OpenRC
+# only sorts services that share a runlevel. A service listed twice starts
+# once.
+#
+# Stop is deliberately explicit: TERM the service pid, then the known session
+# components, then KILL. Xorg/fbpan/fbdmg outlive a dead session-shell (the
+# wrapper is killed while it waits for its foreground child), so a plain
+# pidfile kill would leave a half-dead X behind.
+#
+# No supervise-daemon here on purpose: lp7player exits on poweroff and a
+# respawn would fight the shutdown; supervise-daemon also has a history of
+# respawn loops on this 3.4 kernel (notes/SYSTEM-SERVICES.md). The fallback
+# chain is already inside the scripts: session-shell execs the player on any
+# failure and has its own loop guard (/run/graphite-session.starts).
+
+description="Graphite session (X + shell, desktop or fb player)"
+description_start="Start the session selected in /etc/lgtest-mode"
+description_stop="Stop the session and release the framebuffer"
+
+command="/usr/local/bin/session-run"
+pidfile="/run/session.pid"
+session_log="/var/log/graphite-session.log"
+
+# Session processes in shutdown order; names are unique to the session. The
+# session dbus-daemon (uid 10000) is not in the list: apphost reuses the
+# address cached in /run/user/10000/dbus-graphite.address and killing it would
+# leave a dead socket behind.
+session_procs="graphite-shell lp7player fbdmg fbpan-ng fbpan openbox tint2 Xorg"
+
+depend() {
+	need localmount
+	after wifi boot-time local
+}
+
+# pids of the known session components, one per line
+_session_pids() {
+	for _name in $session_procs; do
+		for _p in $(pidof "$_name" 2>/dev/null); do
+			printf '%s\n' "$_p"
+		done
+	done
+}
+
+_read_mode() {
+	if [ -r /etc/lgtest-mode ]; then
+		_mode=$(sed -n '1{s/[[:space:]]*$//;p;}' /etc/lgtest-mode 2>/dev/null)
+		# Empty or unknown: player. zz-mode.start read the file with `cat`
+		# and its `*)` branch also went to the player for an empty file.
+	else
+		# No file: shell, exactly like zz-mode.start's `|| echo shell`.
+		_mode=shell
+	fi
+	case "$_mode" in
+	shell | desktop | player) ;;
+	*) _mode=player ;;
+	esac
+	printf '%s\n' "$_mode"
+}
+
+# Write a sysfs value, ignoring a missing node on older kernels (the shell of
+# the subshell keeps redirection errors off the console).
+_sysfs_write() {
+	( printf '%s\n' "$2" >"$1" ) 2>/dev/null
+}
+
+# Put the panel and the button light into a visible, non-session state.
+_restore_display() {
+	_brightness=$(sed -n 's/^brightness=\([0-9][0-9]*\)$/\1/p' /etc/lgtest-settings 2>/dev/null | head -n 1)
+	case "$_brightness" in '' | *[!0-9]*) _brightness=150 ;; esac
+	[ "$_brightness" -le 255 ] || _brightness=150
+	[ "$_brightness" -ge 1 ] || _brightness=1
+	_sysfs_write /sys/class/leds/lcd-backlight/brightness "$_brightness"
+
+	_btn=$(sed -n 's/^btnlight=\(.*\)$/\1/p' /etc/lgtest-settings 2>/dev/null | head -n 1)
+	case "$_btn" in
+	on | 255 | 1) _btn=255 ;;
+	off | 0) _btn=0 ;;
+	*) _btn= ;;
+	esac
+	[ -n "$_btn" ] && _sysfs_write /sys/class/leds/button-backlight/brightness "$_btn"
+
+	# Do not write /sys/class/graphics/fb0/console here: on this 3.4 kernel
+	# that write spins forever in fbcon once X/fbdmg are gone (the stop script
+	# stayed in R for minutes and blocked rc-service restart). The panel keeps
+	# the last frame; the next session start reinitialises the framebuffer.
+	return 0
+}
+
+# TERM every session component, wait, then KILL what is left. Only the
+# processes listed in session_procs are touched.
+_sweep_session() {
+	[ -n "$(_session_pids)" ] || return 0
+	for _p in $(_session_pids); do
+		kill -TERM "$_p" 2>/dev/null
+	done
+	_i=0
+	while [ "$_i" -lt 5 ]; do
+		sleep 1
+		[ -n "$(_session_pids)" ] || return 0
+		_i=$((_i + 1))
+	done
+	for _p in $(_session_pids); do
+		kill -KILL "$_p" 2>/dev/null
+	done
+	sleep 1
+	return 0
+}
+
+start() {
+	[ -x "$command" ] || {
+		eerror "$command is missing — install it with os/packaging/system/install.sh"
+		return 1
+	}
+
+	_pid=
+	[ -s "$pidfile" ] && _pid=$(cat "$pidfile" 2>/dev/null)
+	if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+		eend 0 "already running (pid $_pid)"
+		return 0
+	fi
+	rm -f "$pidfile"
+
+	# /tmp is not a tmpfs on every unit yet (P1-11), so a hard reboot can
+	# leave an X socket behind. Without a live Xorg it is stale: drop it
+	# instead of refusing to start the session for the whole boot.
+	if [ -S /tmp/.X11-unix/X0 ] && [ -z "$(pidof Xorg 2>/dev/null)" ]; then
+		rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 2>/dev/null
+	fi
+
+	# Never start a second session on top of a half-dead one: a leftover X
+	# socket or shell/player means the old session did not stop cleanly.
+	if [ -S /tmp/.X11-unix/X0 ] ||
+		[ -n "$(pidof graphite-shell 2>/dev/null)" ] ||
+		[ -n "$(pidof lp7player 2>/dev/null)" ]; then
+		eerror "a session is already running (X socket, graphite-shell or lp7player)"
+		eerror "stop it first: rc-service session stop (or kill Xorg/graphite-shell)"
+		return 1
+	fi
+
+	_mode=$(_read_mode)
+	ebegin "Starting graphite session (mode: $_mode)"
+	# Export so session-run uses the mode read at start time; a later edit of
+	# /etc/lgtest-mode only takes effect on the next start/restart.
+	export GRAPHITE_SESSION_MODE="$_mode"
+	start-stop-daemon --start --background --make-pidfile \
+		--pidfile "$pidfile" --exec "$command" || {
+		eend 1
+		return 1
+	}
+
+	# A session that dies within a few seconds (missing fbset16, no display)
+	# must not be reported as started.
+	_i=0
+	while [ "$_i" -lt 3 ]; do
+		sleep 1
+		[ -n "$(cat "$pidfile" 2>/dev/null)" ] || break
+		kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null || break
+		_i=$((_i + 1))
+	done
+	if [ ! -s "$pidfile" ] || ! kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; then
+		ewend 1 "session exited right after start; see $session_log"
+		return 1
+	fi
+	eend 0 "pid $(cat "$pidfile")"
+}
+
+stop() {
+	ebegin "Stopping graphite session"
+	_pid=
+	[ -s "$pidfile" ] && _pid=$(cat "$pidfile" 2>/dev/null)
+
+	# TERM first: the shell/player can still save its state and exit quietly.
+	if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+		kill -TERM "$_pid" 2>/dev/null
+		_i=0
+		while [ "$_i" -lt 5 ] && kill -0 "$_pid" 2>/dev/null; do
+			sleep 1
+			_i=$((_i + 1))
+		done
+	fi
+
+	# The wrapper may be gone while X/fbpan/shell are still alive.
+	_sweep_session
+	rm -f "$pidfile" /tmp/.X0-lock /tmp/.X11-unix/X0 /run/graphite/Xauthority 2>/dev/null
+	_restore_display
+	eend 0
+}
+
+status() {
+	_pid=
+	[ -s "$pidfile" ] && _pid=$(cat "$pidfile" 2>/dev/null)
+	if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+		einfo "status: started (pid $_pid, mode $(_read_mode))"
+		return 0
+	fi
+	einfo "status: stopped"
+	return 3
+}

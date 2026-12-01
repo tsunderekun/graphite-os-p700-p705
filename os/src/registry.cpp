@@ -2,6 +2,8 @@
 #include "screens.h"
 #include <cstring>
 
+ScreenView *make_open_with();
+
 struct Entry { const char *id; ScreenView *(*fn)(); };
 
 static const Entry table[] = {
@@ -25,6 +27,7 @@ static const Entry table[] = {
     {"reader", make_reader},
     {"video", make_video},
     {"viewer", make_viewer},
+    {"open_with", make_open_with},
     {"clock", make_clock},
     {"usb", make_usb},
     {"set-root", make_set_root},

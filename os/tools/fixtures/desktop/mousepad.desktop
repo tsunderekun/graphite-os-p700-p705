@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Mousepad
+Name[ru]=Текстовый редактор
+Comment=Simple text editor
+Exec=mousepad %F
+Icon=mousepad
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/plain;text/x-csrc;

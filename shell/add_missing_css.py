@@ -1,4 +1,4 @@
-p = r'.\shell\metro.css'
+p = r'D:\lg-test\shell\metro.css'
 s = open(p, encoding='utf-8').read()
 
 block = '''

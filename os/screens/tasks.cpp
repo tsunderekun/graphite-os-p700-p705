@@ -11,6 +11,7 @@ bool hit(int x, int y, int rx, int ry, int rw, int rh) {
 
 struct Tasks : ScreenView {
     const char *id() const override { return "tasks"; }
+    bool transient() const override { return true; }
 
     void draw(Gfx &g) override {
         ui_bg(g);

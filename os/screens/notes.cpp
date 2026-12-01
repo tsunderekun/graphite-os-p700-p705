@@ -10,6 +10,7 @@
 #include "screens.h"
 #include "input.h"
 #include "notes_search.h"
+#include "mime.h"
 #include <X11/keysym.h>
 #include <X11/XF86keysym.h>
 #include <dirent.h>
@@ -49,10 +50,17 @@ const int LIST_Y = 200;
 const int LIST_ROW_H = 64;
 const int LIST_ROWS = 8;
 
+// Keyboard panel is y=512..799 (288 px), the same as the shared KbModel
+// (src/input_text.cpp) after P2-03: six touch rows of 48 px. The touch cell is
+// the whole 48 px row, so gaps and margins still take a tap; the visible key is
+// 44 px tall inside it. 480/11 = 43.6 px cannot meet the 44x44 minimum, so the
+// Cyrillic alphabet is four rows of eight (60 px cells, 56 px keys) and only
+// Latin/digits keep ten columns (48 px cells, 44 px keys).
 const int KB_Y = 512;
-const int KB_PAD = 8;
-const int KB_GAP = 4;
-const int KB_ROW = 52;
+const int KB_ROW = 48;      // touch-row pitch
+const int KB_KEY_H = 44;    // visible key height
+const int KB_INSET = 2;     // visual margin inside the touch cell
+const int KB_ROWS = 6;
 
 bool hit(int x, int y, int rx, int ry, int rw, int rh) {
     return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
@@ -535,6 +543,7 @@ struct Notes : ScreenView {
     }
 
     bool open_file(const std::string &p) {
+        if (mime_detect(p) != FileKind::Text) { app.open_file(p); return false; }
         if (!autosave_now()) return false;
         std::vector<std::string> nx;
         bool cut = false;
@@ -1307,112 +1316,70 @@ struct Notes : ScreenView {
     }
 
     // ------------------------------------------------------------ keyboard
+    // Four letter rows of eight (Cyrillic) or ten (Latin/123); row 0 is
+    // navigation, row 5 is the command row. Every cell is a touch target and
+    // every visible key is 44 px tall, so nothing is below the design minimum.
     void build() {
         keys.clear();
-        const int pad = KB_PAD, gap = KB_GAP, rowh = KB_ROW;
-        const int inner = 480 - pad * 2;
-
-        auto lay = [&](const std::vector<std::string> &ch, int x0, int width, int y) {
-            int n = (int)ch.size();
-            if (!n) return;
-            int base = (width - gap * (n - 1)) / n;
-            int extra = width - (base * n + gap * (n - 1));
-            int x = x0;
-            for (int i = 0; i < n; i++) {
-                Key k;
-                k.x = x;
-                k.y = y;
-                k.w = base + (i < extra ? 1 : 0);
-                k.h = rowh;
-                k.act = K_CHAR;
-                k.text = shift ? upper_cp(ch[(size_t)i]) : ch[(size_t)i];
-                k.label = k.text;
-                keys.push_back(k);
-                x += k.w + gap;
-            }
+        auto put = [&](int col, int n, int row, int act,
+                       const std::string &label, const std::string &text) {
+            Key k;
+            k.x = col * 480 / n;
+            k.w = (col + 1) * 480 / n - k.x;
+            k.y = KB_Y + row * KB_ROW;
+            k.h = KB_ROW;
+            k.act = act;
+            k.label = label;
+            k.text = text;
+            keys.push_back(k);
         };
 
-        int y0 = KB_Y + pad;
-
-        // navigation row: cursor + undo/redo
+        // navigation row: arrows, Home/End, one-shot SHIFT, undo/redo
         {
-            const char *lab[6] = {"←", "→", "HOME", "END", "UNDO", "REDO"};
-            int acts[6] = {K_LEFT, K_RIGHT, K_HOME, K_END, K_UNDO, K_REDO};
-            int n = 6;
-            int base = (inner - gap * (n - 1)) / n;
-            int extra = inner - (base * n + gap * (n - 1));
-            int x = pad;
-            for (int i = 0; i < n; i++) {
-                Key k;
-                k.x = x;
-                k.y = y0;
-                k.w = base + (i < extra ? 1 : 0);
-                k.h = rowh;
-                k.act = acts[i];
-                k.label = lab[i];
-                keys.push_back(k);
-                x += k.w + gap;
-            }
+            const char *lab[7] = {"←", "→", "HOME", "END", "SHIFT", "UNDO",
+                                  "REDO"};
+            int acts[7] = {K_LEFT, K_RIGHT, K_HOME, K_END, K_SHIFT,
+                           K_UNDO, K_REDO};
+            for (int i = 0; i < 7; i++) put(i, 7, 0, acts[i], lab[i], "");
         }
 
-        std::vector<std::string> r0, r1, r2;
+        // Letter rows are exactly eight (Cyrillic) or ten (Latin/123) cells
+        // wide: 480/10 = 48 px cell, 44 px key. An eleventh symbol would make
+        // the key 39 px and break the 44 px minimum (the old layout's bug).
+        std::vector<std::string> r[4];
         if (layer == 0) {
             if (lang == 0) {
-                r0 = cps("йцукенгшщзх");
-                r1 = cps("фывапролджэ");
-                r2 = cps("ячсмитьбюъ");
+                r[0] = cps("йцукенгш");
+                r[1] = cps("щзхъфыва");
+                r[2] = cps("пролджэя");
+                r[3] = cps("чсмитьбю");
             } else {
-                r0 = cps("qwertyuiop");
-                r1 = cps("asdfghjkl;");
-                r2 = cps("zxcvbnm,./");
+                r[0] = cps("qwertyuiop");
+                r[1] = cps("asdfghjkl;");
+                r[2] = cps("zxcvbnm,./");
+                r[3] = cps("?!'\"-()@#%");
             }
         } else {
-            r0 = cps("1234567890");
-            r1 = cps("-/:;()&\"'@");
-            r2 = cps(".,?!_+=*%#~");
+            r[0] = cps("1234567890");
+            r[1] = cps("-/:;()&\"'@");
+            r[2] = cps(".,?!_+=*%#");
+            r[3] = cps("$|\\[]{}<>~");
+        }
+        for (int row = 1; row <= 4; row++) {
+            int n = (int)r[row - 1].size();
+            for (int i = 0; i < n; i++) {
+                std::string ch = r[row - 1][(size_t)i];
+                if (shift) ch = upper_cp(ch);
+                put(i, n, row, K_CHAR, ch, ch);
+            }
         }
 
-        int yl = y0 + rowh + gap;
-        lay(r0, pad, inner, yl);
-        lay(r1, pad, inner, yl + (rowh + gap));
-
-        int y2 = yl + 2 * (rowh + gap);
-        if (layer == 0) {
-            int sw = 52;
-            int x = pad;
-            Key sh;
-            sh.x = x;
-            sh.y = y2;
-            sh.w = sw;
-            sh.h = rowh;
-            sh.act = K_SHIFT;
-            sh.label = "SHIFT";
-            keys.push_back(sh);
-            lay(r2, pad + sw + gap, inner - sw - gap, y2);
-        } else {
-            lay(r2, pad, inner, y2);
-        }
-
-        // bottom row: 123/АБВ · EN/RU · ПРОБЕЛ · DEL · ВВОД
-        int y3 = yl + 3 * (rowh + gap);
-        const double units[5] = {1.2, 1.0, 4.0, 1.0, 2.2};
-        int avail = inner - gap * 4;
-        double total = 0;
-        for (double u : units) total += u;
-        int x = pad;
-        int acts[5] = {K_LAYER, K_LANG, K_SPACE, K_DEL, K_ENTER};
-        const char *labels[5] = {layer ? "АБВ" : "123", lang ? "РУС" : "ENG",
-                                 "ПРОБЕЛ", "DEL", "ВВОД"};
-        for (int i = 0; i < 5; i++) {
-            Key k;
-            k.x = x;
-            k.y = y3;
-            k.w = (i == 4) ? (pad + inner - x) : (int)(avail * units[i] / total);
-            k.h = rowh;
-            k.act = acts[i];
-            k.label = labels[i];
-            keys.push_back(k);
-            x += k.w + gap;
+        // command row: 123/АБВ · ENG/РУС · ПРОБЕЛ · DEL · ВВОД
+        {
+            const char *lab[5] = {layer ? "АБВ" : "123", lang ? "РУС" : "ENG",
+                                  "ПРОБЕЛ", "DEL", "ВВОД"};
+            int acts[5] = {K_LAYER, K_LANG, K_SPACE, K_DEL, K_ENTER};
+            for (int i = 0; i < 5; i++) put(i, 5, 5, acts[i], lab[i], "");
         }
     }
 
@@ -1441,6 +1408,7 @@ struct Notes : ScreenView {
     void draw_keys(Gfx &g) {
         g.rect(0, KB_Y, g.cv.w, 800 - KB_Y, theme.bar);
         g.hline(0, KB_Y, g.cv.w, theme.line2);
+        const int bottom = KB_Y + (KB_ROWS - 1) * KB_ROW;
         for (const Key &k : keys) {
             bool enter = k.act == K_ENTER;
             bool on = (k.act == K_SHIFT && shift) || (k.act == K_LAYER && layer);
@@ -1451,14 +1419,20 @@ struct Notes : ScreenView {
                                  : (k.act == K_CHAR ? theme.fg
                                                     : (on ? theme.accent : theme.dim));
             if (dead) col = theme.dim;
-            int px = enter ? 14 : (k.act == K_CHAR ? 16 : 12);
+            int px = enter ? 14
+                   : k.act == K_CHAR ? 16
+                   : (k.y == bottom ? 13 : 12);
             int flags = TF_CENTER | (enter ? TF_BOLD : 0);
-            g.rect(k.x, k.y, k.w, k.h, fill);
+            // The touch cell fills the whole 48 px row; the key is drawn inside
+            // it with a 2 px margin so the gutter stays tappable.
+            g.rect(k.x + KB_INSET, k.y + KB_INSET, k.w - 2 * KB_INSET, KB_KEY_H,
+                   fill);
             // Input already uses the shifted codepoint; the label must follow
             // so the keyboard does not look like it will type lowercase.
             std::string label = (shift && k.act == K_CHAR) ? upper_cp(k.label)
                                                            : k.label;
-            g.text(k.x + k.w / 2, k.y + (k.h - px) / 2 - 1, label, px, col, flags);
+            g.text(k.x + k.w / 2, k.y + KB_INSET + (KB_KEY_H - px) / 2 - 1,
+                   label, px, col, flags);
         }
     }
 
@@ -1910,9 +1884,8 @@ struct Notes : ScreenView {
             return true;
         }
         for (const Key &k : keys) {
-            // Add the neighboring half-gap to each keyboard hit target.
-            if (!hit(x, y, k.x - KB_GAP / 2, k.y,
-                     k.w + KB_GAP, k.h)) continue;
+            // The key rect is the full touch cell (48 px row, column span).
+            if (!hit(x, y, k.x, k.y, k.w, k.h)) continue;
             press_rename(k);
             return true;
         }
@@ -1949,9 +1922,8 @@ struct Notes : ScreenView {
             return true;
         }
         for (const Key &k : keys) {
-            // Add the neighboring half-gap to each keyboard hit target.
-            if (!hit(x, y, k.x - KB_GAP / 2, k.y,
-                     k.w + KB_GAP, k.h)) continue;
+            // The key rect is the full touch cell (48 px row, column span).
+            if (!hit(x, y, k.x, k.y, k.w, k.h)) continue;
             press(k);
             return true;
         }

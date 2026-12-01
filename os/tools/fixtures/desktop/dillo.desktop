@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Dillo
+Name[ru]=Дилло
+GenericName=Web Browser
+Comment=Lightweight web browser
+Exec=dillo %u
+Icon=dillo
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;

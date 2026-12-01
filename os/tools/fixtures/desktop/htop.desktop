@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Htop
+Name[ru]=Монитор процессов
+Exec=htop
+Icon=htop
+Terminal=true
+Categories=System;

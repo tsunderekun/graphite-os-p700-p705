@@ -57,9 +57,10 @@ static const AccentDef accents[] = {
     {"green", "Зелёный", {"#79c47a", "#61ad63", "#0b160c"},
                          {"#2f6b33", "#24532a", "#f2f8f1"},
                          {"#255328", "#1e4220", "#f2ece0"}},
-    {"red", "Красный", {"#e4675c", "#c9544a", "#1a0b09"},
-                       {"#a1362c", "#832a21", "#fbf1ee"},
-                       {"#842c24", "#6a231d", "#f2ece0"}},
+    // No "red": it is deliberately not released because it carries the
+    // power/danger meaning (notes/THEMES-PROPOSAL.md §5 rule 3,
+    // notes/SETTINGS-SPEC.md). set-display builds its cells and its "N акцентов"
+    // counter from this table, so an entry here has to be selectable.
 };
 
 static const int NTHEMES = (int)(sizeof(defs) / sizeof(defs[0]));
@@ -116,4 +117,16 @@ const char *const *accent_ids(int *n) {
     for (int i = 0; i < NACCENTS; i++) ids[i] = accents[i].id;
     if (n) *n = NACCENTS;
     return ids;
+}
+
+// Display label for an accent id, from the same table theme_set() uses. Empty
+// for an unknown or retired id (e.g. a stale "red" in an old settings file), so
+// callers can fall back instead of printing a name that no longer exists.
+// Declared by the screens that need it; graphite.h is shared, so no new symbol
+// is added there.
+const char *accent_label(const char *id) {
+    if (!id || !*id) return "";
+    for (int i = 0; i < NACCENTS; i++)
+        if (!std::strcmp(accents[i].id, id)) return accents[i].name;
+    return "";
 }

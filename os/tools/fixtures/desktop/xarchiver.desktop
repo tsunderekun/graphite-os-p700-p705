@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Xarchiver
+Exec=xarchiver %F
+Icon=xarchiver
+Terminal=false
+MimeType=application/zip;application/x-tar;

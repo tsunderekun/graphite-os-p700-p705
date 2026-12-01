@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Old
+Name[ru_RU]=Старое
+Exec=oldapp

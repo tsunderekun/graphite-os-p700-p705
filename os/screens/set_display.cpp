@@ -2,6 +2,7 @@
 //
 // Grid: 24 px side margins, 432 px column, 8 px rhythm (see DESIGN-SYSTEM.md).
 #include "graphite.h"
+#include "format.h"
 #include "power_policy.h"
 #include <cstdio>
 #include <cstring>
@@ -10,6 +11,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <algorithm>
+
+// Accent cells, their labels and the footer counter all come from the accent
+// table in src/theme.cpp (accent_ids/accent_label), so the screen cannot offer
+// fewer accents than the engine has or count them differently.
+const char *accent_label(const char *id);
 
 namespace {
 
@@ -21,8 +27,7 @@ const int kPreviewY = 104;
 const int kPreviewH = 80;
 const int kThemesY = 212;     // first theme row (7 × 44)
 const int kThemeRow = 44;
-const int kAccentY = 544;     // first swatch (4 × 108 cells)
-const int kAccentCell = 108;
+const int kAccentY = 547;     // first swatch; selected frame top = kAccentY - 4
 const int kTimerLinkY = 620;
 const int kBrightY = 680;
 
@@ -39,8 +44,7 @@ unsigned now_ms() {
 const char *const THEMES[7] = {
     "graphite", "ember", "slate", "book", "book-n", "paper", "paper-n"
 };
-const char *const ACCENTS[4] = { "turquoise", "amber", "blue", "green" };
-const char *const ACCENT_NAMES[4] = { "Бирюза", "Янтарь", "Синий", "Зелёный" };
+const int kThemes = (int)(sizeof THEMES / sizeof THEMES[0]);
 
 bool texture_on() { return cfg.get("tex", "auto") != "off"; }
 
@@ -159,13 +163,19 @@ struct DisplayScreen : ScreenView {
         draw_preview(g);
 
         const std::string cur = theme.id ? theme.id : "graphite";
-        const std::string ac = cfg.get("accent", "");
+        std::string ac = cfg.get("accent", "");
+        if (!ac.empty()) {
+            const char *lab = accent_label(ac.c_str());
+            if (!lab || !*lab) ac.clear();   // retired id (e.g. "red")
+        }
+        int nacc = 0;
+        const char *const *acc = accent_ids(&nacc);
         const char *acp = ac.empty() ? nullptr : ac.c_str();
 
         // ── ТЕМА: 7 rows × 44, chips 20 × 20 ──────────────────────────
         ui_section(g, 184, "ТЕМА");
         int y = kThemesY;
-        for (int i = 0; i < 7; i++) {
+        for (int i = 0; i < kThemes; i++) {
             theme_set(THEMES[i], nullptr);
             std::string nm = theme.name;
             int fam = theme.family;
@@ -184,15 +194,18 @@ struct DisplayScreen : ScreenView {
             y += kThemeRow;
         }
 
-        // ── АКЦЕНТ: 4 cells × 108, swatches 44 × 44 ───────────────────
-        ui_section(g, 516, "АКЦЕНТ");
+        // ── АКЦЕНТ: cells fill the 432 px column, swatches 44 × 44 ────
+        // ui_section(508): the 2 × 12 tick ends at 534, the label ink at ~533;
+        // the selected frame starts at kAccentY - 4 = 543, so there are 8 px of
+        // air under the tick (9 under the ink) instead of touching the label.
+        ui_section(g, 508, "АКЦЕНТ");
         const char *native = cur == "ember" ? "amber" : "turquoise";
-        for (int i = 0; i < 4; i++) {
-            theme_set(cur.c_str(), ACCENTS[i]);
+        int cell = nacc > 0 ? kCol / nacc : kCol;
+        for (int i = 0; i < nacc; i++) {
+            theme_set(cur.c_str(), acc[i]);
             uint16_t col = theme.accent;
-            bool on = ac == ACCENTS[i] ||
-                      (ac.empty() && !std::strcmp(ACCENTS[i], native));
-            int cx = kPad + i * kAccentCell + kAccentCell / 2;
+            bool on = ac == acc[i] || (ac.empty() && !std::strcmp(acc[i], native));
+            int cx = kPad + i * cell + cell / 2;
             int sx = cx - 22;
             g.rect(sx, kAccentY, 44, 44, col);
             if (on) {
@@ -201,7 +214,7 @@ struct DisplayScreen : ScreenView {
             } else {
                 g.frame(sx, kAccentY, 44, 44, theme.line);
             }
-            g.text(cx, kAccentY + 50, ACCENT_NAMES[i], 11,
+            g.text(cx, kAccentY + 50, accent_label(acc[i]), 11,
                    on ? theme.fg : theme.dim, TF_CENTER);
         }
         theme_set(cur.c_str(), acp);
@@ -216,13 +229,16 @@ struct DisplayScreen : ScreenView {
 
         // ── ЯРКОСТЬ: track 24…456, knob 16 ───────────────────────────
         g.text(kPad, 781, "ЭКРАН · LM3530", 11, theme.dim);
-        g.text(kRight, 781, "7 ТЕМ · 4 АКЦЕНТА", 11, theme.dim, TF_RIGHT);
+        const std::string foot =
+            ru_count(kThemes, "ТЕМА", "ТЕМЫ", "ТЕМ") + " · " +
+            ru_count(nacc, "АКЦЕНТ", "АКЦЕНТА", "АКЦЕНТОВ");
+        g.text(kRight, 781, foot.c_str(), 11, theme.dim, TF_RIGHT);
     }
 
     bool tap(int x, int y) override {
         if (hit(x, y, 0, 32, 64, 64)) { app.back(); return true; }
 
-        if (y >= kThemesY && y < kThemesY + 7 * kThemeRow) {
+        if (y >= kThemesY && y < kThemesY + kThemes * kThemeRow) {
             int i = (y - kThemesY) / kThemeRow;
             const std::string ac = cfg.get("accent", "");
             if (save_key("theme", THEMES[i])) theme_set(THEMES[i], ac.empty() ? nullptr : ac.c_str());
@@ -230,10 +246,13 @@ struct DisplayScreen : ScreenView {
         }
 
         if (y >= kAccentY - 4 && y < kAccentY + 62 && x >= kPad && x < kRight) {
-            int i = (x - kPad) / kAccentCell;
-            if (i >= 0 && i < 4) {
+            int nacc = 0;
+            const char *const *acc = accent_ids(&nacc);
+            int cell = nacc > 0 ? kCol / nacc : kCol;
+            int i = (x - kPad) / cell;
+            if (i >= 0 && i < nacc) {
                 const std::string cur = theme.id ? theme.id : "graphite";
-                if (save_key("accent", ACCENTS[i])) theme_set(cur.c_str(), ACCENTS[i]);
+                if (save_key("accent", acc[i])) theme_set(cur.c_str(), acc[i]);
                 return true;
             }
         }

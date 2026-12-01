@@ -99,6 +99,9 @@ struct ScreenView {
     virtual void tick(unsigned now) { (void)now; }
     virtual bool animated() const { return false; }
     virtual bool overlay() const { return false; }
+    // A transient shell surface sits above the base screen and must not become
+    // the destination of an unlock.  Ordinary application screens stay false.
+    virtual bool transient() const { return false; }
     virtual bool scrollable() const { return false; }
     virtual int content_height(int viewport_h) const { return viewport_h; }
     virtual int scroll_top() const { return 96; }
@@ -122,6 +125,7 @@ struct App {
     std::map<std::string, ScreenView *> cache;
     bool dirty = true;
     bool running = true;
+    bool resume_app_on_unlock = false;
     unsigned now = 0;
     unsigned last_tick = 0;
     unsigned last_clock = 0;
@@ -139,6 +143,8 @@ struct App {
     unsigned toast_until = 0;
     std::string open_path;   // pending file to open in notes (set by files/info)
     std::string pending_file; // explicit file handoff to reader/viewer
+    std::string open_with_path; // path retained while the handler chooser is shown
+    std::string open_with_mime;
 
     bool init();
     ScreenView *open(const char *id);   // push (home resets the stack)

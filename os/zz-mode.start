@@ -3,9 +3,17 @@
 # shell   -> X + graphite-shell (falls back to player inside session-shell)
 # desktop -> openbox/tint2 for debugging
 # player  -> fb player, no X (default fallback)
+#
+# P1-16: the session is an OpenRC service now — /etc/init.d/session starts
+# /usr/local/bin/session-run (see os/packaging/system/session.initd). With the
+# service installed this file does nothing: it stays only as the fallback for
+# a rootfs without it, so an older os/install.sh cannot `exec` a second
+# session into the `local` service.
+[ -x /etc/init.d/session ] && exit 0
+
 M=$(cat /etc/lgtest-mode 2>/dev/null || echo shell)
 case "$M" in
-    desktop) exec /usr/local/bin/session-desktop ;;
-    shell)   exec /usr/local/bin/session-shell ;;
-    *)       exec /usr/local/bin/session-player ;;
+	desktop) exec /usr/local/bin/session-desktop ;;
+	shell)   exec /usr/local/bin/session-shell ;;
+	*)       exec /usr/local/bin/session-player ;;
 esac
